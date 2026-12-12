@@ -1,27 +1,33 @@
 # Image Grid Combiner (+ Pillow)
 
 import os
+import re
 import sys
 import io
 import json
 import math
 import time
+import struct
 import base64
 import random
 import colorsys
 import traceback
 import threading
+import collections
 import tkinter as tk
 from tkinter import ttk, filedialog, colorchooser, messagebox
-from dataclasses import dataclass, field
-from typing import Optional, List, Dict, Tuple
+from tkinter import font as tkfont
 
 try:
-    from PIL import Image, ImageDraw, ImageFont, ImageTk
+    import PIL
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageTk
     Image.MAX_IMAGE_PIXELS = None
     HAS_PIL = True
+    _pil_ver = getattr(PIL, "__version__", getattr(PIL, "PILLOW_VERSION", "0.0"))
+    PIL_HAS_STROKE = tuple(int(x) for x in _pil_ver.split(".")[:2]) >= (6, 2)
 except ImportError:
     HAS_PIL = False
+    PIL_HAS_STROKE = False
 
 try:
     from PIL import ImageGrab
@@ -30,46 +36,86 @@ except Exception:
     ImageGrab = None
     HAS_IMAGEGRAB = False
 
-MAIN_VERSION = "v0.16"
+MAIN_VERSION = "v0.17"
+# tkinter старых версий падает на символах выше U+FFFF
+ZOOM_ICON = "\U0001F50D" if sys.version_info >= (3, 8) else "\u2315"
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff")
 PREVIEW_DELAY = 500
 SETTINGS_FILE_NAME = "image-grid-combiner-settings.json"
-AUTO_PIXEL_LIMIT = 100_000_000
-HARD_PIXEL_LIMIT = 10_000_000_000
+AUTO_PIXEL_LIMIT = 100000000
+HARD_PIXEL_LIMIT = 10000000000
 
-DEFAULTS = {
-    "input_folder": os.getcwd(),
-    "output_file": "combined_grid.png",
-    "output_dir": "",
-    "font_size": 16,
-    "font_size_scale": 1,
-    "font_path": "",
-    "font_bold": False,
-    "font_italic": False,
-    "font_underline": False,
-    "gap": 16,
-    "padding": 8,
-    "line_spacing": 6,
-    "show_labels": True,
-    "size_mode": "orig",
-    "bg_color": "#FFFFFF",
-    "text_color": "#000000",
-    "random_bg_color": False,
-    "target_ratio": 1.0,
-    "force_cols": 0,
-    "img_align_x": "center",
-    "img_align_y": "top",
-    "label_position": "bottom",
-    "label_align": "center",
-    "sort_key": "name",
-    "window_geometry": "900x500+15+15",
-    "window_maximized": False,
-    "auto_preview_update": True,
-    "preview_max_size": 1000,
-    "thumbnail_max_size": 96,
-    "output_max_megapixels": 0,
-    "theme": "light",
-}
+COUNTER_MASK = "[C]"
+COUNTER_RE = re.compile(r"\[c\]", re.IGNORECASE)
+COUNTER_DIGITS = 2
+UI_FONT_MIN = 7
+UI_FONT_MAX = 24
+ACCENT_FONT_NAME = "IGCAccentFont"
+UI_FONT_NAMES = ("TkDefaultFont", "TkTextFont", "TkFixedFont", "TkMenuFont",
+                 "TkHeadingFont", "TkCaptionFont", "TkSmallCaptionFont",
+                 "TkIconFont", "TkTooltipFont", ACCENT_FONT_NAME)
+
+# Уровни журнала (формат строки: "[УРОВЕНЬ] Раздел: сообщение")
+LOG_DEBUG = "ОТЛАДКА"
+LOG_INFO = "ИНФО"
+LOG_WARN = "ВНИМАНИЕ"
+LOG_ERROR = "ОШИБКА"
+LOG_MAX_RECORDS = 5000
+
+
+def print_log(msg, level=LOG_INFO):
+    if sys.stdout is not None:
+        print("[{}] {}".format(level, msg))
+
+
+def no_log(msg, level=LOG_INFO):
+    pass
+
+# ---------------------------------------------------------------------------
+# Настройки: всё описано здесь. Чтобы добавить параметр, достаточно одной строки
+# (и виджета, привязанного к self.v["имя"]). Тип берётся из значения по умолчанию.
+#   PREVIEW: влияет на картинку, при изменении обновляется предпросмотр
+#   KEEP:    не меняется кнопкой "Сброс настроек"
+# ---------------------------------------------------------------------------
+
+PREVIEW, KEEP = 1, 2
+
+SETTINGS = collections.OrderedDict([
+    # имя                    (по умолчанию,        флаги)
+    ("input_folder",          (os.getcwd(),         KEEP)),
+    ("output_file",           ("combined_grid.png", KEEP)),
+    ("output_dir",            ("",                  KEEP)),
+    ("output_counter",        (1,                   KEEP)),
+    ("font_size",             (16,                  PREVIEW)),
+    ("font_path",             ("",                  PREVIEW)),
+    ("font_bold",             (False,               PREVIEW)),
+    ("font_italic",           (False,               PREVIEW)),
+    ("font_underline",        (False,               PREVIEW)),
+    ("gap",                   (16,                  PREVIEW)),
+    ("padding",               (8,                   PREVIEW)),
+    ("line_spacing",          (6,                   PREVIEW)),
+    ("show_labels",           (True,                PREVIEW)),
+    ("size_mode",             ("orig",              PREVIEW)),
+    ("bg_color",              ("#FFFFFF",           PREVIEW)),
+    ("text_color",            ("#000000",           PREVIEW)),
+    ("random_bg_color",       (False,               PREVIEW)),
+    ("target_ratio",          (1.0,                 PREVIEW)),
+    ("force_cols",            (0,                   PREVIEW)),
+    ("img_align_x",           ("center",            PREVIEW)),
+    ("img_align_y",           ("top",               PREVIEW)),
+    ("label_position",        ("bottom",            PREVIEW)),
+    ("label_align",           ("center",            PREVIEW)),
+    ("sort_key",              ("name",              PREVIEW)),
+    ("auto_preview_update",   (True,                0)),
+    ("preview_max_size",      (1000,                0)),
+    ("thumbnail_max_size",    (96,                  0)),
+    ("output_max_megapixels", (0,                   0)),
+    ("theme",                 ("light",             KEEP)),
+    ("ui_font_size",          (9,                   0)),
+    ("verbose_log",           (False,               0)),
+])
+DEFAULT_GEOMETRY = "900x500+15+15"
+VAR_TYPES = {bool: tk.BooleanVar, int: tk.IntVar, float: tk.DoubleVar, str: tk.StringVar}
 
 # https://fonts.google.com/specimen/Press+Start+2P
 EMBEDDED_FONT_NAME = "PressStart2P-Regular.ttf"
@@ -92,7 +138,7 @@ def embedded_font_bytes() -> bytes:
     return EMBEDDED_FONT_BYTES_CACHE
 
 
-def random_pastel_color() -> Tuple[int, int, int]:
+def random_pastel_color() -> tuple:
     h = random.random()
     s = random.uniform(0.15, 0.35)
     v = random.uniform(0.88, 1.0)
@@ -100,7 +146,7 @@ def random_pastel_color() -> Tuple[int, int, int]:
     return (int(r * 255), int(g * 255), int(b * 255))
 
 
-def hex_to_rgb(s: str) -> Tuple[int, int, int]:
+def hex_to_rgb(s: str) -> tuple:
     s = s.lstrip("#")
     if len(s) == 3:
         s = "".join(c * 2 for c in s)
@@ -125,9 +171,9 @@ THEMES = {
         "border":     "#a0a0a0",
         "hint_fg":    "#555555",
         "accent_fg":  "#a00000",
-        "hover_border": "#222222",
-        "tooltip_bg": "#ffffe1",
-        "tooltip_fg": "#000000",
+        "log_debug":  "#777777",
+        "log_warn":   "#9a5b00",
+        "log_error":  "#b00000",
     },
     "dark": {
         "bg":         "#2b2b2b",
@@ -142,13 +188,31 @@ THEMES = {
         "border":     "#555555",
         "hint_fg":    "#b0b0b0",
         "accent_fg":  "#ff8080",
-        "hover_border": "#888888",
-        "tooltip_bg": "#3a3a3a",
-        "tooltip_fg": "#e6e6e6",
+        "log_debug":  "#909090",
+        "log_warn":   "#f0b35a",
+        "log_error":  "#ff7070",
     },
 }
 
-def apply_ttk_theme(root, theme_name: str, palette: dict):
+if hasattr(ttk, "Spinbox"):
+    Spinbox = ttk.Spinbox
+else:                                   # ttk.Spinbox появился только в Python 3.7
+    class Spinbox(ttk.Entry):
+        def __init__(self, master=None, **kw):
+            ttk.Entry.__init__(self, master, "ttk::spinbox", **kw)
+
+        def set(self, value):
+            self.tk.call(self._w, "set", value)
+
+
+def _trace_write(var, callback):
+    if hasattr(var, "trace_add"):
+        var.trace_add("write", callback)
+    else:                               # Python < 3.6
+        var.trace("w", callback)
+
+
+def apply_ttk_theme(root, palette: dict):
     """Настраивает ttk.Style под выбранную палитру."""
     style = ttk.Style(root)
     try:
@@ -171,7 +235,9 @@ def apply_ttk_theme(root, theme_name: str, palette: dict):
                     foreground=palette["fg"])
     style.configure("Accent.TLabelframe", background=palette["bg"])
     style.configure("Accent.TLabelframe.Label", background=palette["bg"],
-                    foreground=palette["fg"], font=("TkDefaultFont", 9, "bold"))
+                    foreground=palette["fg"], font=ACCENT_FONT_NAME)
+    style.configure("Hint.TLabel", foreground=palette["hint_fg"])
+    style.configure("Busy.TLabel", foreground=palette["accent_fg"])
     style.configure("TButton", background=palette["bg"], foreground=palette["fg"])
     style.map("TButton",
               background=[("active", palette["select_bg"]),
@@ -246,56 +312,70 @@ def apply_ttk_theme(root, theme_name: str, palette: dict):
                           ("disabled", palette["hint_fg"])])
 
 
-def apply_tk_theme_recursive(widget, palette: dict, skip=()):
-    """Рекурсивно применяет цвета к 'классическим' tk-виджетам."""
-    for w in widget.winfo_children():
-        if w in skip:
-            continue
-        try:
-            cls = w.winfo_class()
-            if cls in ("Frame", "Toplevel"):
-                w.configure(bg=palette["bg"])
-            elif cls == "Label":
-                # свеотчи и тултипы красим тоже
-                w.configure(bg=palette["bg"], fg=palette["fg"])
-            elif cls == "Canvas":
-                w.configure(bg=palette["canvas_bg"], highlightthickness=0)
-            elif cls == "Text":
-                w.configure(bg=palette["log_bg"], fg=palette["log_fg"],
-                            insertbackground=palette["log_fg"],
-                            selectbackground=palette["select_bg"],
-                            selectforeground=palette["select_fg"])
-            elif cls == "Entry":
-                w.configure(bg=palette["field_bg"], fg=palette["field_fg"],
-                            insertbackground=palette["field_fg"],
-                            selectbackground=palette["select_bg"],
-                            selectforeground=palette["select_fg"])
-        except tk.TclError:
-            pass
-        apply_tk_theme_recursive(w, palette, skip=skip)
-
-
 # ---------------------------------------------------------------------------
 # Модель
 # ---------------------------------------------------------------------------
 
-@dataclass
-class ImageItem:
-    path: str
-    name: str
-    label: str
-    width: int = 0
-    height: int = 0
-    thumb: object = None
-    enabled: bool = True
-    error: str = ""
+def _upgrade_bmp_header(path):
+    """BMP с заголовком 52/56 байт (BITMAPV2/V3) не читается старым Pillow.
+    Возвращает содержимое файла с заголовком, дополненным нулями до 108 байт
+    (BITMAPV4), или None, если это не такой файл. Пиксели не меняются."""
+    with open(path, "rb") as f:
+        head = f.read(18)
+        if len(head) < 18 or head[:2] != b"BM":
+            return None
+        size = struct.unpack("<I", head[14:18])[0]
+        if size not in (52, 56):
+            return None
+        data = head + f.read()
+    pad = 108 - size
+    offset = struct.unpack("<I", data[10:14])[0]
+    return b"".join((
+        b"BM", struct.pack("<I", len(data) + pad), data[6:10],
+        struct.pack("<II", offset + pad, 108),
+        data[18:14 + size], bytes(pad), data[14 + size:]))
+
+
+def _open_image(path):
+    try:
+        return Image.open(path)
+    except OSError:
+        data = _upgrade_bmp_header(path)
+        if data is None:
+            raise
+        return Image.open(io.BytesIO(data))
+
+
+class _Record:
+    """Замена dataclass: сравнение по значениям полей, без хэширования."""
+    __hash__ = None
+
+    def __eq__(self, other):
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        return self.__dict__ == other.__dict__
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        return result if result is NotImplemented else not result
+
+
+class ImageItem(_Record):
+    def __init__(self, path: str, name: str, label: str, width: int = 0,
+                 height: int = 0, thumb: object = None, enabled: bool = True,
+                 error: str = ""):
+        self.path = path
+        self.name = name
+        self.label = label
+        self.width = width
+        self.height = height
+        self.thumb = thumb
+        self.enabled = enabled
+        self.error = error
 
     def load_thumb(self, thumb_size=(48, 48)) -> bool:
-        if not HAS_PIL:
-            self.error = "Pillow не установлен"
-            return False
         try:
-            with Image.open(self.path) as im:
+            with _open_image(self.path) as im:
                 self.width, self.height = im.size
                 if not self.width or not self.height:
                     raise ValueError("нулевой размер")
@@ -313,50 +393,91 @@ class ImageItem:
             return False
 
     def open_full(self):
-        im = Image.open(self.path)
+        im = _open_image(self.path)
         if im.mode != "RGBA":
             im = im.convert("RGBA")
         return im
 
 
-@dataclass
-class LayoutItem:
-    item: ImageItem
-    lines: List[str]
-    line_h: int
-    text_h: int
-    text_w: int
-    block_w: int
-    block_h: int
-    iw: int
-    ih: int
-    padding: int
+class LayoutItem(_Record):
+    def __init__(self, item: ImageItem, lines: list, line_h: int, text_h: int,
+                 text_w: int, block_w: int, block_h: int, iw: int, ih: int,
+                 padding: int):
+        self.item = item
+        self.lines = lines
+        self.line_h = line_h
+        self.text_h = text_h
+        self.text_w = text_w
+        self.block_w = block_w
+        self.block_h = block_h
+        self.iw = iw
+        self.ih = ih
+        self.padding = padding
 
 
-@dataclass
-class GridLayout:
-    items: List[LayoutItem]
-    cols: int
-    rows: int
-    cell_w: int
-    cell_h: int
-    gap: int
-    canvas_w: int
-    canvas_h: int
-    scale_factor: float = 1.0
+class GridLayout(_Record):
+    def __init__(self, items: list, cols: int, rows: int, cell_w: int,
+                 cell_h: int, gap: int, canvas_w: int, canvas_h: int,
+                 scale_factor: float, line_spacing: int, cells: list):
+        self.items = items
+        self.cols = cols
+        self.rows = rows
+        self.cell_w = cell_w
+        self.cell_h = cell_h
+        self.gap = gap
+        self.canvas_w = canvas_w
+        self.canvas_h = canvas_h
+        self.scale_factor = scale_factor
+        self.line_spacing = line_spacing
+        self.cells = cells                      # (x, y, ширина, высота)
 
 
-@dataclass
-class BuildResult:
-    ok: bool = False
-    message: str = ""
-    image: object = None
-    cells: Dict[str, Tuple[int, int, int, int]] = field(default_factory=dict)
+class BuildResult(_Record):
+    def __init__(self, ok: bool = False, message: str = "",
+                 image: object = None, cells: dict = None):
+        self.ok = ok
+        self.message = message
+        self.image = image
+        self.cells = {} if cells is None else cells
 
 
 # ---------------------------------------------------------------------------
 # Текст
 # ---------------------------------------------------------------------------
+
+def _font_width(f, text):
+    if hasattr(f, "getlength"):
+        return f.getlength(text)
+    if hasattr(f, "getbbox"):
+        return f.getbbox(text)[2]
+    return f.getsize(text)[0]          # старый Pillow
+
+
+def _draw_text(draw, x, y, text, font, color, stroke):
+    if PIL_HAS_STROKE:
+        draw.text(
+            (x, y), text, font=font, fill=color,
+            stroke_width=stroke, stroke_fill=color,
+            anchor="la",
+        )
+    elif not stroke:
+        draw.text((x, y), text, font=font, fill=color)
+    else:
+        # Pillow < 6.2 не умеет обводку: расширяем маску текста сами
+        asc, desc = font.getmetrics()
+        pad = stroke + max(2, (asc + desc) // 4)
+        size = (int(_font_width(font, text)) + pad * 2, asc + desc + pad * 2)
+        mask = Image.new("L", size, 0)
+        ImageDraw.Draw(mask).text((pad, pad), text, font=font, fill=255)
+        mask = mask.filter(ImageFilter.MaxFilter(stroke * 2 + 1))
+        draw.bitmap((x - pad, y - pad), mask, fill=color)
+
+
+def _alpha_composite(base, overlay, x, y):
+    # старый Pillow не принимает отрицательные координаты назначения
+    base.alpha_composite(overlay, (max(0, x), max(0, y)),
+                         (max(0, -x), max(0, -y)))
+
 
 class TextRenderer:
     def __init__(self):
@@ -372,19 +493,12 @@ class TextRenderer:
         self._ascent = 0
         self._descent = 0
 
-    def use_font(self, path, size):
+    def set_font(self, size, path="", data=b""):
+        """Шрифт из байтов data (встроенный) или из файла path."""
         self.font_path = path or ""
-        self.font_bytes = b""
-        self._font_buf = None
-        self.font_size = max(1, int(size))
-        self._pil_font = None
-        self._pil_cache_key = None
-
-    def use_font_bytes(self, data, size, name=EMBEDDED_FONT_NAME):
-        self.font_path = name
         self.font_bytes = data or b""
-        self._font_buf = None
         self.font_size = max(1, int(size))
+        self._font_buf = None
         self._pil_font = None
         self._pil_cache_key = None
 
@@ -397,16 +511,11 @@ class TextRenderer:
         """Возвращает копию с масштабированным размером шрифта."""
         size = max(1, int(round(self.font_size * factor)))
         r = TextRenderer()
-        if self.font_bytes:
-            r.use_font_bytes(self.font_bytes, size, name=self.font_path)
-        elif self.font_path and os.path.isfile(self.font_path):
-            r.use_font(self.font_path, size)
+        r.set_font(size, self.font_path, self.font_bytes)
         r.set_styles(self.bold, self.italic, self.underline)
         return r
 
     def _get_pil_font(self):
-        if not HAS_PIL:
-            return None
         if self.font_bytes:
             key = ("bytes", hash(self.font_bytes), self.font_size)
         elif self.font_path and os.path.isfile(self.font_path):
@@ -441,7 +550,7 @@ class TextRenderer:
     def has_font(self) -> bool:
         return self._get_pil_font() is not None
 
-    def _metrics(self) -> Tuple[int, int]:
+    def _metrics(self) -> tuple:
         f = self._get_pil_font()
         if f is None:
             size = self.font_size or 8
@@ -452,13 +561,13 @@ class TextRenderer:
         asc, desc = self._metrics()
         return max(1, asc + desc)
 
-    def measure(self, text: str) -> Tuple[int, int]:
+    def measure(self, text: str) -> tuple:
         f = self._get_pil_font()
         if f is None:
             w = max(1, len(text) * max(1, (self.font_size or 8) // 2))
             return w, self.line_height()
         try:
-            w = f.getlength(text) if hasattr(f, "getlength") else f.getbbox(text)[2]
+            w = _font_width(f, text)
             w = max(1, int(round(w)))
             if self.bold:
                 w += 2
@@ -476,11 +585,7 @@ class TextRenderer:
         if self.italic:
             self._draw_italic(draw, x, y, text, f, color, stroke)
         else:
-            draw.text(
-                (x, y), text, font=f, fill=color,
-                stroke_width=stroke, stroke_fill=color,
-                anchor="la",
-            )
+            _draw_text(draw, x, y, text, f, color, stroke)
         if self.underline:
             w = self._text_width(f, text)
             asc, _desc = self._metrics()
@@ -490,7 +595,7 @@ class TextRenderer:
 
     def _text_width(self, f, text: str) -> int:
         try:
-            w = f.getlength(text) if hasattr(f, "getlength") else f.getbbox(text)[2]
+            w = _font_width(f, text)
         except Exception:
             w, _ = self.measure(text)
         w = max(1, int(round(w)))
@@ -506,11 +611,7 @@ class TextRenderer:
         tmp_h = max(1, asc + desc + pad * 2)
         layer = Image.new("RGBA", (tmp_w, tmp_h), (0, 0, 0, 0))
         ld = ImageDraw.Draw(layer)
-        ld.text(
-            (pad, pad), text, font=font, fill=color,
-            stroke_width=stroke, stroke_fill=color,
-            anchor="la",
-        )
+        _draw_text(ld, pad, pad, text, font, color, stroke)
         shear = 0.2
         layer = layer.transform(
             layer.size, Image.AFFINE,
@@ -522,16 +623,16 @@ class TextRenderer:
             return
         if base_image.mode != "RGBA":
             base_image = base_image.convert("RGBA")
-        base_image.alpha_composite(layer, (x - pad, y - pad))
+        _alpha_composite(base_image, layer, x - pad, y - pad)
 
 
-def wrap_text(text: str, max_width: int, renderer: TextRenderer) -> List[str]:
+def wrap_text(text: str, max_width: int, renderer: TextRenderer) -> list:
     if not text:
         return [""]
     words = text.split()
     if not words:
         return [""]
-    lines: List[str] = []
+    lines = []
     current = ""
     for word in words:
         candidate = (current + " " + word) if current else word
@@ -564,7 +665,7 @@ def wrap_text(text: str, max_width: int, renderer: TextRenderer) -> List[str]:
 # Планирование сетки и оценка масштаба
 # ---------------------------------------------------------------------------
 
-def calculate_grid(n: int, target_ratio: float = 1.0) -> Tuple[int, int]:
+def calculate_grid(n: int, target_ratio: float = 1.0) -> tuple:
     if n <= 1:
         return (1, max(n, 1))
     best = (n, 1)
@@ -577,61 +678,6 @@ def calculate_grid(n: int, target_ratio: float = 1.0) -> Tuple[int, int]:
             best_score = score
             best = (cols, rows)
     return best
-
-
-def _estimate_scale(items, settings, renderer, preview, preview_max_size):
-    """Возвращает (scale_factor, user_pixel_limit, cols, rows)."""
-    n = len(items)
-    target_ratio = float(settings["target_ratio"])
-    force_cols = int(settings["force_cols"])
-    gap = int(settings["gap"])
-    padding = int(settings["padding"])
-    line_spacing = int(settings["line_spacing"])
-    label_pos = settings.get("label_position", "bottom")
-
-    if force_cols > 0:
-        est_cols = force_cols
-    else:
-        est_cols, _ = calculate_grid(n, target_ratio)
-    est_rows = math.ceil(n / est_cols)
-
-    max_w = max(it.width for it in items)
-    max_h = max(it.height for it in items)
-
-    lh = renderer.line_height()
-    worst_text_h = 0
-    for it in items:
-        approx_lines = max(1, len(it.label) * lh // max(1, max_w))
-        approx_lines = min(approx_lines, 20)
-        worst_text_h = max(worst_text_h, approx_lines * (lh + line_spacing))
-
-    if label_pos in ("bottom", "top"):
-        cell_w = max_w
-        cell_h = max_h + padding + worst_text_h + padding
-    else:
-        cell_w = max_w + padding + max_w // 2 + padding
-        cell_h = max_h
-
-    canvas_w = est_cols * cell_w + (est_cols + 1) * gap
-    canvas_h = est_rows * cell_h + (est_rows + 1) * gap
-    est_pixels = canvas_w * canvas_h
-
-    if preview:
-        typical = max(1, max(max_w, max_h))
-        target_cell = max(32, int(preview_max_size) // 4) if preview_max_size > 0 else typical
-        scale = target_cell / typical if typical > target_cell else 1.0
-        return scale, HARD_PIXEL_LIMIT, est_cols, est_rows
-
-    output_max_mp = float(settings.get("output_max_megapixels", 0) or 0)
-    if output_max_mp > 0:
-        user_pixel_limit = min(int(output_max_mp * 1_000_000), HARD_PIXEL_LIMIT)
-    else:
-        user_pixel_limit = AUTO_PIXEL_LIMIT
-
-    scale = 1.0
-    if est_pixels > user_pixel_limit:
-        scale = math.sqrt(user_pixel_limit / est_pixels)
-    return scale, user_pixel_limit, est_cols, est_rows
 
 
 def _build_layout(items, renderer, settings, scale_factor, log):
@@ -656,7 +702,7 @@ def _build_layout(items, renderer, settings, scale_factor, log):
         target_w = max(1, int(round(target_w * scale_factor)))
         target_h = max(1, int(round(target_h * scale_factor)))
 
-    layout_items: List[LayoutItem] = []
+    layout_items = []
     for it in items:
         if target_w is not None:
             sw, sh = it.width, it.height
@@ -688,7 +734,7 @@ def _build_layout(items, renderer, settings, scale_factor, log):
             block_h = ih + padding + text_h + padding
         else:
             block_w = iw + padding + text_w + padding
-            block_h = ih
+            block_h = max(ih, text_h)
 
         layout_items.append(LayoutItem(
             item=it, lines=lines, line_h=lh_i,
@@ -696,111 +742,84 @@ def _build_layout(items, renderer, settings, scale_factor, log):
             block_w=block_w, block_h=block_h,
             iw=iw, ih=ih, padding=padding,
         ))
-    return layout_items, gap, padding, line_spacing
+
+    # Слева/справа: общая ширина колонки подписи, чтобы картинки стояли ровно
+    if show_labels and label_pos in ("left", "right"):
+        column_w = max(li.text_w for li in layout_items)
+        for li in layout_items:
+            li.text_w = column_w
+            li.block_w = li.iw + padding + column_w + padding
+    return layout_items, gap, line_spacing
 
 
-def _fit_canvas_to_limit(layout_items, cols, rows, cell_w, cell_h, gap,
-                         limit, log):
-    """Уменьшает layout и геометрию, если холст превышает лимит пикселей."""
-    canvas_w = cols * cell_w + (cols + 1) * gap
-    canvas_h = rows * cell_h + (rows + 1) * gap
-    if canvas_w * canvas_h <= limit:
-        return layout_items, cell_w, cell_h, gap, canvas_w, canvas_h
-
-    k = math.sqrt(limit / (canvas_w * canvas_h))
-    target_w = max(1, int(canvas_w * k))
-    target_h = max(1, int(canvas_h * k))
-
-    sx = target_w / (cols * cell_w + (cols + 1) * gap)
-    sy = target_h / (rows * cell_h + (rows + 1) * gap)
-    s = min(sx, sy)
-
-    cell_w = max(1, int(cell_w * s))
-    cell_h = max(1, int(cell_h * s))
-    gap = max(1, int(gap * s))
-
-    new_items = []
-    for li in layout_items:
-        scale = cell_h / max(1, li.block_h) if li.block_h else 1.0
-        if li.block_w:
-            scale = min(scale, cell_w / li.block_w)
-        scale = min(scale, 1.0)
-        new_items.append(LayoutItem(
-            item=li.item,
-            lines=li.lines,
-            line_h=max(1, int(li.line_h * scale)),
-            text_h=max(1, int(li.text_h * scale)),
-            text_w=max(1, int(li.text_w * scale)),
-            block_w=max(1, int(li.block_w * scale)),
-            block_h=max(1, int(li.block_h * scale)),
-            iw=max(1, int(li.iw * scale)),
-            ih=max(1, int(li.ih * scale)),
-            padding=max(1, int(li.padding * scale)),
-        ))
-
-    canvas_w = cols * cell_w + (cols + 1) * gap
-    canvas_h = rows * cell_h + (rows + 1) * gap
-    log("Холст уменьшен до {}x{} ({:.1f} Мп)".format(
-        canvas_w, canvas_h, canvas_w * canvas_h / 1e6))
-    return new_items, cell_w, cell_h, gap, canvas_w, canvas_h
+def _pixel_limit(settings) -> int:
+    max_mp = float(settings.get("output_max_megapixels", 0) or 0)
+    if max_mp > 0:
+        return min(int(max_mp * 1000000), HARD_PIXEL_LIMIT)
+    return AUTO_PIXEL_LIMIT
 
 
 def _prepare_layout(items, settings, renderer, preview, preview_max_size, log):
-    """Общий пайплайн: оценка → масштаб → layout → фит по лимиту."""
-    scale, limit, _cols, _rows = _estimate_scale(
-        items, settings, renderer, preview, preview_max_size)
-
+    """Макет сетки. Если холст не влезает в лимит, весь макет (картинки, отступы
+    и шрифт) пересчитывается в меньшем масштабе, поэтому подписи не наезжают."""
+    scale = 1.0
     if preview:
-        log("Превью: scale_factor={:.3f}".format(scale))
-
-    if scale < 1.0:
-        renderer = renderer.scaled_copy(scale)
-
-    layout_items, gap, _padding, _line_spacing = _build_layout(
-        items, renderer, settings, scale, log)
-
-    cell_w = max(li.block_w for li in layout_items)
-    cell_h = max(li.block_h for li in layout_items)
-
-    force_cols = int(settings["force_cols"])
-    if force_cols > 0:
-        cols = force_cols
-        rows = math.ceil(len(items) / cols)
+        limit = HARD_PIXEL_LIMIT
+        typical = max(1, max(max(it.width, it.height) for it in items))
+        if preview_max_size > 0:
+            target = max(32, int(preview_max_size) // 4)
+            scale = min(1.0, target / typical)
     else:
-        cols, rows = calculate_grid(len(items), float(settings["target_ratio"]))
+        limit = _pixel_limit(settings)
 
-    if not preview:
-        layout_items, cell_w, cell_h, gap, canvas_w, canvas_h = _fit_canvas_to_limit(
-            layout_items, cols, rows, cell_w, cell_h, gap, limit, log)
-    else:
+    cols = int(settings["force_cols"])
+    if cols <= 0:
+        cols, _ = calculate_grid(len(items), float(settings["target_ratio"]))
+    rows = math.ceil(len(items) / cols)
+
+    for _attempt in range(30):
+        scaled = renderer.scaled_copy(scale) if scale < 1.0 else renderer
+        layout_items, gap, line_spacing = _build_layout(
+            items, scaled, settings, scale, log)
+        cell_w = max(li.block_w for li in layout_items)
+        cell_h = max(li.block_h for li in layout_items)
         canvas_w = cols * cell_w + (cols + 1) * gap
         canvas_h = rows * cell_h + (rows + 1) * gap
+        if canvas_w * canvas_h <= limit:
+            break
+        scale *= math.sqrt(limit / (canvas_w * canvas_h)) * 0.995
 
-    return GridLayout(
-        items=layout_items, cols=cols, rows=rows,
-        cell_w=cell_w, cell_h=cell_h, gap=gap,
-        canvas_w=canvas_w, canvas_h=canvas_h, scale_factor=scale,
-    ), renderer, limit
+    if not preview and scale < 1.0:
+        log("Сборка: превышен лимит пикселей, масштаб уменьшен до {:.3f}".format(scale),
+            LOG_WARN)
+
+    cells = [(gap + (i % cols) * (cell_w + gap), gap + (i // cols) * (cell_h + gap),
+              cell_w, cell_h) for i in range(len(layout_items))]
+    layout = GridLayout(
+        items=layout_items, cols=cols, rows=rows, cell_w=cell_w, cell_h=cell_h,
+        gap=gap, canvas_w=canvas_w, canvas_h=canvas_h, scale_factor=scale,
+        line_spacing=line_spacing, cells=cells)
+    return layout, scaled, limit
 
 
 # ---------------------------------------------------------------------------
 # Рендер
 # ---------------------------------------------------------------------------
 
-def _paste_image(canvas, layout_item, img_x, img_y, preview, preview_thumbs, scale, log):
+def _paste_image(canvas, layout_item, img_x, img_y, preview, preview_thumbs, log):
     it = layout_item.item
     iw, ih = layout_item.iw, layout_item.ih
 
     if preview:
         thumb = preview_thumbs.get(it.path)
         if thumb is None:
-            log("Пропуск (нет миниатюры) {}".format(it.name))
+            log("Превью: пропуск {} (нет миниатюры)".format(it.name), LOG_WARN)
             return
         try:
             t = thumb if thumb.size == (iw, ih) else thumb.resize((iw, ih), Image.BILINEAR)
-            canvas.alpha_composite(t, (img_x, img_y))
+            _alpha_composite(canvas, t, img_x, img_y)
         except Exception as e:
-            log("Пропуск (превью) {}: {}: {}".format(it.name, type(e).__name__, e))
+            log("Превью: пропуск {}: {}: {}".format(it.name, type(e).__name__, e), LOG_WARN)
         return
 
     full = None
@@ -809,14 +828,14 @@ def _paste_image(canvas, layout_item, img_x, img_y, preview, preview_thumbs, sca
         if full.size != (iw, ih):
             full = full.resize((iw, ih), Image.LANCZOS)
     except MemoryError:
-        log("Пропуск (память) {}".format(it.name))
+        log("Сборка: пропуск {} (не хватает памяти)".format(it.name), LOG_ERROR)
     except Exception as e:
-        log("Пропуск (открытие) {}: {}: {}".format(it.name, type(e).__name__, e))
+        log("Сборка: не открыт {}: {}: {}".format(it.name, type(e).__name__, e), LOG_ERROR)
     if full is not None:
         try:
-            canvas.alpha_composite(full, (img_x, img_y))
+            _alpha_composite(canvas, full, img_x, img_y)
         except Exception as e:
-            log("Пропуск (вставка) {}: {}: {}".format(it.name, type(e).__name__, e))
+            log("Сборка: не вставлен {}: {}: {}".format(it.name, type(e).__name__, e), LOG_ERROR)
         finally:
             try:
                 full.close()
@@ -873,7 +892,7 @@ def _compute_positions(li: LayoutItem, cell_x, cell_y, cell_w, cell_h,
         text_box_y = block_y
         text_box_w = li.block_w
     elif label_pos == "left":
-        text_box_x = block_x
+        text_box_x = block_x + li.padding
         text_box_y = block_y
         text_box_w = li.text_w
     else:  # right
@@ -898,16 +917,20 @@ def _compute_positions(li: LayoutItem, cell_x, cell_y, cell_w, cell_h,
             img_y = block_y + off
         else:
             img_y = block_y + off // 2
-        img_x = block_x if label_pos == "left" else block_x + li.text_w + li.padding
+        if label_pos == "left":
+            img_x = block_x + li.padding + li.text_w + li.padding
+        else:
+            img_x = block_x
 
     return img_x, img_y, text_box_x, text_box_y, text_box_w
 
 
 def _render_grid(layout: GridLayout, settings, renderer, preview,
-                 preview_thumbs, bg_color, text_color, line_spacing, log):
+                 preview_thumbs, bg_color, text_color, log):
     canvas = Image.new("RGBA", (layout.canvas_w, layout.canvas_h),
                        (bg_color[0], bg_color[1], bg_color[2], 255))
     draw = ImageDraw.Draw(canvas)
+    draw._image = canvas          # в старом Pillow этого атрибута нет (нужен курсиву)
 
     img_align_x = settings.get("img_align_x", "center")
     img_align_y = settings.get("img_align_y", "top")
@@ -915,18 +938,12 @@ def _render_grid(layout: GridLayout, settings, renderer, preview,
     label_align = settings.get("label_align", "center")
     show_labels = bool(settings.get("show_labels", True))
 
-    for idx, li in enumerate(layout.items):
-        r = idx // layout.cols
-        c = idx % layout.cols
-        cell_x = layout.gap + c * (layout.cell_w + layout.gap)
-        cell_y = layout.gap + r * (layout.cell_h + layout.gap)
-
+    for li, (cell_x, cell_y, cell_w, cell_h) in zip(layout.items, layout.cells):
         img_x, img_y, tbx, tby, tbw = _compute_positions(
-            li, cell_x, cell_y, layout.cell_w, layout.cell_h,
+            li, cell_x, cell_y, cell_w, cell_h,
             img_align_x, img_align_y, label_pos, show_labels)
 
-        _paste_image(canvas, li, img_x, img_y, preview, preview_thumbs,
-                     layout.scale_factor, log)
+        _paste_image(canvas, li, img_x, img_y, preview, preview_thumbs, log)
 
         if not show_labels or not li.lines:
             continue
@@ -934,31 +951,26 @@ def _render_grid(layout: GridLayout, settings, renderer, preview,
         if label_pos in ("bottom", "top"):
             text_y = tby
         else:
-            if label_align == "left":
-                text_y = tby
-            elif label_align == "right":
-                text_y = tby + (li.ih - li.text_h)
-            else:
-                text_y = tby + (li.ih - li.text_h) // 2
+            # "Верх / Центр / Низ" — относительно самой картинки, в пределах ячейки
+            k = {"left": 0.0, "right": 1.0}.get(label_align, 0.5)
+            text_y = img_y + int((li.ih - li.text_h) * k)
+            text_y = max(tby, min(text_y, tby + li.block_h - li.text_h))
 
         for line in li.lines:
             lw, _ = renderer.measure(line)
-            if label_pos in ("bottom", "top"):
-                if label_align == "left":
-                    line_x = tbx
-                elif label_align == "right":
-                    line_x = tbx + (tbw - lw)
-                else:
-                    line_x = tbx + (tbw - lw) // 2
+            if label_pos == "left":
+                line_x = tbx + (tbw - lw)      # прижато к картинке справа
+            elif label_pos == "right":
+                line_x = tbx                   # прижато к картинке слева
+            elif label_align == "left":
+                line_x = tbx
+            elif label_align == "right":
+                line_x = tbx + (tbw - lw)
             else:
                 line_x = tbx + (tbw - lw) // 2
             renderer.draw(draw, line_x, text_y, line, text_color)
-            text_y += li.line_h + line_spacing
+            text_y += li.line_h + layout.line_spacing
 
-    used_rows = math.ceil(len(layout.items) / layout.cols)
-    final_h = layout.gap + used_rows * (layout.cell_h + layout.gap)
-    if final_h < layout.canvas_h:
-        canvas = canvas.crop((0, 0, layout.canvas_w, final_h))
     return canvas
 
 
@@ -967,11 +979,8 @@ def _render_grid(layout: GridLayout, settings, renderer, preview,
 # ---------------------------------------------------------------------------
 
 def preview_grid(items, settings, renderer, preview_max_size=1000,
-                 bg_override=None, log=lambda m: None) -> BuildResult:
+                 bg_override=None, log=no_log) -> BuildResult:
     """Собирает уменьшенный предпросмотр на основе готовых миниатюр."""
-    if not HAS_PIL:
-        return BuildResult(False, "Pillow не установлен")
-
     enabled = [it for it in items if it.enabled and it.width > 0 and it.thumb is not None]
     if not enabled:
         return BuildResult(False, "Нет изображений с готовыми миниатюрами")
@@ -982,63 +991,48 @@ def preview_grid(items, settings, renderer, preview_max_size=1000,
 
     bg = tuple(bg_override) if bg_override is not None else tuple(settings["bg_color"])
     text_color = tuple(settings["text_color"])
-    line_spacing = int(settings["line_spacing"])
 
     layout, renderer, _limit = _prepare_layout(
         enabled, settings, renderer, preview=True,
         preview_max_size=preview_max_size, log=log)
 
-    line_spacing_eff = max(0, int(round(line_spacing * layout.scale_factor)))
     thumbs = {it.path: it.thumb for it in enabled}
 
     try:
         canvas = _render_grid(layout, settings, renderer, True, thumbs,
-                              bg, text_color, line_spacing_eff, log)
+                              bg, text_color, log)
     except MemoryError:
         return BuildResult(False, "Не хватает памяти для предпросмотра")
-    
-    # Карта «путь к файлу → прямоугольник ячейки на холсте (в пикселях превью)»
-    cells: Dict[str, Tuple[int, int, int, int]] = {}
-    for idx, li in enumerate(layout.items):
-        r = idx // layout.cols
-        c = idx % layout.cols
-        cell_x = layout.gap + c * (layout.cell_w + layout.gap)
-        cell_y = layout.gap + r * (layout.cell_h + layout.gap)
-        cells[li.item.path] = (cell_x, cell_y, layout.cell_w, layout.cell_h)
 
+    # «путь к файлу → ячейка» для рамки выделения
+    cells = {li.item.path: cell for li, cell in zip(layout.items, layout.cells)}
     return BuildResult(True, "", canvas, cells)
 
 
-def build_grid(items, out_path, settings, renderer, log=print,
+def build_grid(items, out_path, settings, renderer, log=print_log,
                bg_override=None) -> BuildResult:
     """Собирает финальное изображение и сохраняет в out_path."""
-    if not HAS_PIL:
-        return BuildResult(False, "Pillow не установлен")
-
     enabled = [it for it in items if it.enabled and it.width > 0]
     if not enabled:
         return BuildResult(False, "Нет включённых изображений.")
 
     show_labels = bool(settings.get("show_labels", True))
     if show_labels and not renderer.has_font():
-        log("Шрифт недоступен (ни файл, ни встроенный).")
         return BuildResult(False, "Шрифт недоступен (ни файл, ни встроенный).")
 
     bg = tuple(bg_override) if bg_override is not None else tuple(settings["bg_color"])
     text_color = tuple(settings["text_color"])
-    line_spacing = int(settings["line_spacing"])
 
     layout, renderer, limit = _prepare_layout(
         enabled, settings, renderer, preview=False,
         preview_max_size=0, log=log)
 
-    log("Сетка: {} x {}".format(layout.cols, layout.rows))
-
-    line_spacing_eff = max(0, int(round(line_spacing * layout.scale_factor)))
+    log("Сборка: сетка {} x {}, холст {}x{}".format(
+        layout.cols, layout.rows, layout.canvas_w, layout.canvas_h))
 
     try:
         canvas = _render_grid(layout, settings, renderer, False, {},
-                              bg, text_color, line_spacing_eff, log)
+                              bg, text_color, log)
     except MemoryError:
         return BuildResult(False,
                            "Не хватает памяти для холста {}x{} ({:.1f} Мп)."
@@ -1047,7 +1041,7 @@ def build_grid(items, out_path, settings, renderer, log=print,
     except Exception as e:
         return BuildResult(False, "Ошибка рендера: {}: {}".format(type(e).__name__, e))
 
-    # Финальная проверка размера на всякий случай
+    # Страховка на случай, если макет не удалось подогнать под лимит
     w, h = canvas.size
     if w * h > limit:
         k = math.sqrt(limit / (w * h))
@@ -1055,8 +1049,8 @@ def build_grid(items, out_path, settings, renderer, log=print,
         resized = canvas.resize(new_size, Image.LANCZOS)
         canvas.close()
         canvas = resized
-        log("Финальное уменьшение до {}x{} ({:.1f} Мп)".format(
-            new_size[0], new_size[1], new_size[0] * new_size[1] / 1e6))
+        log("Сборка: финальное уменьшение до {}x{} ({:.1f} Мп)".format(
+            new_size[0], new_size[1], new_size[0] * new_size[1] / 1e6), LOG_WARN)
 
     try:
         canvas.convert("RGB").save(out_path, "PNG")
@@ -1065,7 +1059,7 @@ def build_grid(items, out_path, settings, renderer, log=print,
     except Exception as e:
         return BuildResult(False, "Ошибка сохранения: {}: {}".format(type(e).__name__, e))
 
-    log("Результат: {} ({}x{})".format(out_path, canvas.size[0], canvas.size[1]))
+    log("Сборка: сохранён {} ({}x{})".format(out_path, canvas.size[0], canvas.size[1]))
     return BuildResult(True, "")
 
 
@@ -1076,16 +1070,9 @@ def build_grid(items, out_path, settings, renderer, log=print,
 class ToolTip:
     """Всплывающая подсказка для кнопок интерфейса."""
 
-    def __init__(self, widget, text, delay=1000, wrap_length=220,
-                 bg="#ffffe1", fg="#000000", relief="solid", bd=1):
+    def __init__(self, widget, text):
         self.widget = widget
         self.text = text
-        self.delay = delay
-        self.wrap_length = wrap_length
-        self.bg = bg
-        self.fg = fg
-        self.relief = relief
-        self.bd = bd
         self._tip_win = None
         self._after_id = None
         widget.bind("<Enter>", self._on_enter, add="+")
@@ -1094,7 +1081,7 @@ class ToolTip:
 
     def _on_enter(self, _event=None):
         self._cancel()
-        self._after_id = self.widget.after(self.delay, self._show)
+        self._after_id = self.widget.after(1000, self._show)
 
     def _on_leave(self, _event=None):
         self._cancel()
@@ -1119,9 +1106,9 @@ class ToolTip:
         win.attributes("-topmost", True)
         label = tk.Label(
             win, text=self.text, justify="left",
-            background=self.bg, foreground=self.fg,
-            relief=self.relief, borderwidth=self.bd,
-            wraplength=self.wrap_length, padx=6, pady=3,
+            background="#ffffe1", foreground="#000000",
+            relief="solid", borderwidth=1,
+            wraplength=220, padx=6, pady=3,
         )
         label.pack()
         win.update_idletasks()
@@ -1141,10 +1128,6 @@ class ToolTip:
             self._tip_win = None
 
 
-def add_tooltip(widget, text, **kwargs):
-    return ToolTip(widget, text, **kwargs)
-
-
 # ---------------------------------------------------------------------------
 # Приложение
 # ---------------------------------------------------------------------------
@@ -1158,23 +1141,32 @@ class App(tk.Tk):
                 "Не найден модуль Pillow.\nУстановите: pip install pillow"
             )
             raise SystemExit(1)
-        style = ttk.Style(self)
-        style.configure("Accent.TLabelframe.Label",
-                        font=("TkDefaultFont", 9, "bold"))
+        self._log_records = []
+        self._accent_font = tkfont.Font(self, name=ACCENT_FONT_NAME,
+                                        exists=False, weight="bold")
+        self._accent_font.configure(
+            family=tkfont.nametofont("TkDefaultFont").actual("family"))
         self.title("Image Grid Combiner " + MAIN_VERSION + " by pav13")
         self.minsize(300, 200)
 
         self._loaded = self._load_settings()
-        self.geometry(self._loaded.get("window_geometry", DEFAULTS["window_geometry"]))
+        self.geometry(self._loaded.get("window_geometry", DEFAULT_GEOMETRY))
         self._restore_maximized = bool(self._loaded.get("window_maximized", False))
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._init_vars(self._loaded)
         self._init_state()
 
+        self._apply_ui_font()
         self._build_ui()
+        self.log("Программа: запуск {}".format(MAIN_VERSION))
+        if self._settings_error:
+            self.log("Настройки: файл не прочитан, взяты значения по умолчанию: {}"
+                     .format(self._settings_error), LOG_WARN)
+        else:
+            self.log("Настройки: {}".format(self._settings_path()), LOG_DEBUG)
         self._configure_renderer()
-        self._apply_theme(self.theme_var.get(), initial=True)
+        self._apply_theme(self.v["theme"].get(), initial=True)
         
         self.after(100, self.refresh_files)
         self._normal_geometry = self.geometry()
@@ -1184,49 +1176,48 @@ class App(tk.Tk):
 
     # --- Инициализация переменных ---
 
-    def _init_vars(self, s):
-        get = lambda k: s.get(k, DEFAULTS[k])
-        self.theme_var = tk.StringVar(value=get("theme"))
-        self.input_folder_var = tk.StringVar(value=get("input_folder"))
-        self.output_file_var = tk.StringVar(value=get("output_file"))
-        self.output_dir_var = tk.StringVar(value=get("output_dir"))
-        self.font_size_var = tk.IntVar(value=get("font_size"))
-        self.font_size_scale_var = tk.IntVar(value=get("font_size_scale"))
+    def _init_vars(self, saved):
+        """Создаёт self.v[имя] для каждой строки таблицы SETTINGS."""
+        self.v = {}
+        for key, (default, _flags) in SETTINGS.items():
+            var = VAR_TYPES[type(default)](self, value=default)
+            if saved.get(key) is not None:
+                try:
+                    var.set(saved[key])
+                except (tk.TclError, ValueError):
+                    pass                      # повреждённое значение в JSON
+            self.v[key] = var
 
-        saved_font = get("font_path")
-        self.font_path_var = tk.StringVar(
-            value=saved_font if saved_font and os.path.isfile(saved_font) else "")
+        # настройки v0.17 и старше: "размер" x "множитель" -> один размер
+        if "font_size_scale" in saved:
+            try:
+                self.v["font_size"].set(
+                    int(saved["font_size"]) * max(1, int(saved["font_size_scale"])))
+            except (KeyError, TypeError, ValueError):
+                pass
 
-        self.font_bold_var = tk.BooleanVar(value=get("font_bold"))
-        self.font_italic_var = tk.BooleanVar(value=get("font_italic"))
-        self.font_underline_var = tk.BooleanVar(value=get("font_underline"))
-        self.gap_var = tk.IntVar(value=get("gap"))
-        self.padding_var = tk.IntVar(value=get("padding"))
-        self.line_space_var = tk.IntVar(value=get("line_spacing"))
-        self.size_mode_var = tk.StringVar(value=get("size_mode"))
-        self.show_labels_var = tk.BooleanVar(value=get("show_labels"))
-        self.bg_var = tk.StringVar(value=get("bg_color"))
-        self.text_var = tk.StringVar(value=get("text_color"))
-        self.ratio_var = tk.DoubleVar(value=get("target_ratio"))
-        self.cols_var = tk.IntVar(value=get("force_cols"))
-        self.sort_var = tk.StringVar(value=get("sort_key"))
-        self.random_bg_color_var = tk.BooleanVar(value=get("random_bg_color"))
-        self.img_align_x_var = tk.StringVar(value=get("img_align_x"))
-        self.img_align_y_var = tk.StringVar(value=get("img_align_y"))
-        self.label_pos_var = tk.StringVar(value=get("label_position"))
-        self.label_align_var = tk.StringVar(value=get("label_align"))
-        self.auto_preview_var = tk.BooleanVar(value=get("auto_preview_update"))
-        self.preview_max_size_var = tk.IntVar(value=get("preview_max_size"))
-        self.thumbnail_max_size_var = tk.IntVar(value=get("thumbnail_max_size"))
-        self.output_max_megapixels_var = tk.IntVar(value=get("output_max_megapixels"))
+        font = self.v["font_path"].get()
+        if font and not os.path.isfile(font):
+            self.v["font_path"].set("")
+        size = self._get("ui_font_size")
+        self.v["ui_font_size"].set(min(UI_FONT_MAX, max(UI_FONT_MIN, size)))
+
+    def _get(self, key):
+        """Значение настройки; если поле пустое или неверное, то по умолчанию."""
+        default = SETTINGS[key][0]
+        try:
+            return type(default)(self.v[key].get())
+        except (tk.TclError, ValueError):
+            return default
 
     def _init_state(self):
-        self.items: List[ImageItem] = []
-        self.item_by_path: Dict[str, ImageItem] = {}
+        self.items = []
+        self.item_by_path = {}
         self.renderer = TextRenderer()
         self._embedded_font_bytes = embedded_font_bytes()
         self._random_bg_color = random_pastel_color()
-        self._preview_cells: Dict[str, Tuple[int, int, int, int]] = {}
+        self._preview_cells = {}
+        self._canvases = []
         
         self.preview_image = None
         self._preview_pil = None
@@ -1237,7 +1228,6 @@ class App(tk.Tk):
         self._thumbs_active = False
 
         self._hover_win = None
-        self._hover_label = None
         self._hover_job = None
         self._hover_photo = None
         self._hover_current_path = None
@@ -1248,7 +1238,7 @@ class App(tk.Tk):
         self._rename_entry = None
         self._rename_var = None
         self._rename_path = None
-        self._rename_saved_selection: List[str] = []
+        self._rename_saved_selection = []
 
     # --- Настройки ---
 
@@ -1256,13 +1246,17 @@ class App(tk.Tk):
         return os.path.join(os.path.dirname(os.path.abspath(__file__)), SETTINGS_FILE_NAME)
 
     def _load_settings(self) -> dict:
+        self._settings_error = ""
+        if not os.path.isfile(self._settings_path()):
+            return {}
         try:
             with open(self._settings_path(), "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
                 return data
-        except Exception:
-            pass
+            self._settings_error = "неверный формат"
+        except Exception as e:
+            self._settings_error = "{}: {}".format(type(e).__name__, e)
         return {}
 
     def _is_maximized(self) -> bool:
@@ -1280,53 +1274,22 @@ class App(tk.Tk):
         return False
 
     def _collect_settings(self) -> dict:
-        if self._is_maximized():
-            geo = getattr(self, "_normal_geometry", None) or self.geometry()
-            maximized = True
-        else:
-            geo = self.geometry()
-            maximized = False
-        return {
-            "_comment": "Image Grid Combiner {} settings".format(MAIN_VERSION),
-            "input_folder": self.input_folder_var.get(),
-            "output_file": self.output_file_var.get(),
-            "output_dir": self.output_dir_var.get(),
-            "font_size": int(self.font_size_var.get()),
-            "font_size_scale": int(self.font_size_scale_var.get()),
-            "font_path": self.font_path_var.get(),
-            "font_bold": bool(self.font_bold_var.get()),
-            "font_italic": bool(self.font_italic_var.get()),
-            "font_underline": bool(self.font_underline_var.get()),
-            "gap": int(self.gap_var.get()),
-            "padding": int(self.padding_var.get()),
-            "line_spacing": int(self.line_space_var.get()),
-            "show_labels": bool(self.show_labels_var.get()),
-            "size_mode": self.size_mode_var.get(),
-            "bg_color": self.bg_var.get(),
-            "text_color": self.text_var.get(),
-            "target_ratio": float(self.ratio_var.get()),
-            "force_cols": int(self.cols_var.get()),
-            "img_align_x": self.img_align_x_var.get(),
-            "img_align_y": self.img_align_y_var.get(),
-            "label_position": self.label_pos_var.get(),
-            "label_align": self.label_align_var.get(),
-            "sort_key": self.sort_var.get(),
-            "random_bg_color": bool(self.random_bg_color_var.get()),
-            "window_geometry": geo,
-            "window_maximized": maximized,
-            "auto_preview_update": bool(self.auto_preview_var.get()),
-            "preview_max_size": int(self.preview_max_size_var.get()),
-            "thumbnail_max_size": int(self.thumbnail_max_size_var.get()),
-            "output_max_megapixels": int(self.output_max_megapixels_var.get()),
-            "theme": self.theme_var.get(),
-        }
+        maximized = self._is_maximized()
+        geo = self._normal_geometry if maximized else self.geometry()
+        data = collections.OrderedDict()
+        data["_comment"] = "Image Grid Combiner {} settings".format(MAIN_VERSION)
+        data.update((key, self._get(key)) for key in SETTINGS)
+        data["window_geometry"] = geo
+        data["window_maximized"] = maximized
+        return data
 
     def _save_settings(self):
         try:
             with open(self._settings_path(), "w", encoding="utf-8") as f:
                 json.dump(self._collect_settings(), f, ensure_ascii=False, indent=2)
+            self.log("Настройки: сохранены в {}".format(self._settings_path()), LOG_DEBUG)
         except Exception as e:
-            print("Не удалось сохранить настройки:", e)
+            self._show_error("Настройки", "не удалось сохранить: {}".format(e))
 
     def _apply_maximized(self):
         try:
@@ -1361,100 +1324,89 @@ class App(tk.Tk):
                 "Сбросить все настройки к значениям по умолчанию?"
         ):
             return
-        d = DEFAULTS
-        self.font_size_var.set(d["font_size"])
-        self.font_size_scale_var.set(d["font_size_scale"])
-        self.gap_var.set(d["gap"])
-        self.padding_var.set(d["padding"])
-        self.line_space_var.set(d["line_spacing"])
-        self.show_labels_var.set(d["show_labels"])
-        self.size_mode_var.set(d["size_mode"])
-        self.ratio_var.set(d["target_ratio"])
-        self.cols_var.set(d["force_cols"])
-        self.sort_var.set(d["sort_key"])
-        self.bg_var.set(d["bg_color"])
-        self.text_var.set(d["text_color"])
-        self.random_bg_color_var.set(d["random_bg_color"])
-        self.img_align_x_var.set(d["img_align_x"])
-        self.img_align_y_var.set(d["img_align_y"])
-        self.font_bold_var.set(d["font_bold"])
-        self.font_italic_var.set(d["font_italic"])
-        self.font_underline_var.set(d["font_underline"])
-        self.label_pos_var.set(d["label_position"])
-        self.label_align_var.set(d["label_align"])
-        self.font_path_var.set(d["font_path"])
-        self.auto_preview_var.set(d["auto_preview_update"])
-        self.preview_max_size_var.set(d["preview_max_size"])
-        self.thumbnail_max_size_var.set(d["thumbnail_max_size"])
-        self.output_max_megapixels_var.set(d["output_max_megapixels"])
-        self.bg_swatch.configure(bg=self.bg_var.get())
-        self.text_swatch.configure(bg=self.text_var.get())
+        for key, (default, flags) in SETTINGS.items():
+            if not flags & KEEP:
+                self.v[key].set(default)
+        self.bg_swatch.configure(bg=self.v["bg_color"].get())
+        self.text_swatch.configure(bg=self.v["text_color"].get())
         self._on_random_bg_toggle()
+        self._on_show_labels_toggle()
         self._update_label_align_ui()
         self._update_font_hint()
         self._configure_renderer()
         self.schedule_preview()
-        self.log("Настройки сброшены к значениям по умолчанию.\n")
+        self.log("Настройки: сброшены к значениям по умолчанию")
 
     # --- UI хелперы ---
     
     def _apply_theme(self, name: str, initial=False):
         if name not in THEMES:
             name = "light"
-        self.theme_var.set(name)
+        self.v["theme"].set(name)
         palette = THEMES[name]
 
-        apply_ttk_theme(self, name, palette)
+        apply_ttk_theme(self, palette)
         self.configure(bg=palette["bg"])
+        for canvas in self._canvases:
+            canvas.configure(bg=palette["canvas_bg"])
 
-        skip_widgets = set()
-        for w in (getattr(self, "bg_swatch", None),
-                  getattr(self, "text_swatch", None)):
-            if w is not None:
-                skip_widgets.add(w)
-
-        apply_tk_theme_recursive(self, palette, skip=skip_widgets)
-
-        for sw, var in ((getattr(self, "bg_swatch", None), self.bg_var),
-                        (getattr(self, "text_swatch", None), self.text_var)):
-            if sw is not None:
-                try:
-                    sw.configure(bg=var.get(), highlightbackground=palette["border"])
-                except tk.TclError:
-                    pass
-
-        try:
-            self.font_hint_label.configure(foreground=palette["hint_fg"]) \
-                if hasattr(self, "font_hint_label") else None
-        except Exception:
-            pass
-
-        if hasattr(self, "log_text"):
-            self.log_text.configure(bg=palette["log_bg"], fg=palette["log_fg"])
-            
-        if hasattr(self, "preview_busy_label"):
-            try:
-                self.preview_busy_label.configure(foreground=palette["accent_fg"])
-            except tk.TclError:
-                pass
+        self.log_text.configure(bg=palette["log_bg"], fg=palette["log_fg"],
+                                insertbackground=palette["log_fg"],
+                                selectbackground=palette["select_bg"],
+                                selectforeground=palette["select_fg"])
+        self.log_text.tag_configure(LOG_DEBUG, foreground=palette["log_debug"])
+        self.log_text.tag_configure(LOG_INFO, foreground=palette["log_fg"])
+        self.log_text.tag_configure(LOG_WARN, foreground=palette["log_warn"])
+        self.log_text.tag_configure(LOG_ERROR, foreground=palette["log_error"])
 
         if not initial:
-            self.log("Тема: {}".format("тёмная" if name == "dark" else "светлая"))
+            self.log("Интерфейс: тема {}".format("тёмная" if name == "dark" else "светлая"))
 
+
+    def _apply_ui_font(self):
+        try:
+            size = int(self.v["ui_font_size"].get())
+        except (tk.TclError, ValueError):
+            return False          # поле ещё редактируется
+        if not UI_FONT_MIN <= size <= UI_FONT_MAX:
+            return False
+        for name in UI_FONT_NAMES:
+            try:
+                tkfont.Font(root=self, name=name, exists=True).configure(size=size)
+            except tk.TclError:
+                pass
+        line = tkfont.Font(root=self, name="TkDefaultFont", exists=True).metrics("linespace")
+        ttk.Style(self).configure("Treeview", rowheight=line + 6)
+        self._refresh_fields(self)
+        return True
+
+    def _refresh_fields(self, parent):
+        """Поля ввода сами не перерисовывают текст после смены размера шрифта."""
+        for w in parent.winfo_children():
+            if isinstance(w, ttk.Entry):          # включая Spinbox
+                w.configure(font="TkDefaultFont")
+                w.configure(font="TkTextFont")
+            self._refresh_fields(w)
+
+    def _on_ui_font_change(self):
+        if self._apply_ui_font():
+            self.log("Интерфейс: размер шрифта {}".format(self.v["ui_font_size"].get()),
+                     LOG_DEBUG)
 
     def _toggle_theme(self):
-        self._apply_theme("dark" if self.theme_var.get() == "light" else "light")
+        self._apply_theme("dark" if self.v["theme"].get() == "light" else "light")
 
     def _btn(self, parent, **kwargs):
         tip = kwargs.pop("tooltip", None)
         btn = ttk.Button(parent, **kwargs)
         if tip:
-            add_tooltip(btn, tip)
+            ToolTip(btn, tip)
         return btn
 
     def _make_scrollable(self, outer) -> ttk.Frame:
         """Оборачивает содержимое в прокручиваемый Canvas и возвращает inner-фрейм."""
         canvas = tk.Canvas(outer, highlightthickness=0)
+        self._canvases.append(canvas)
         vbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=vbar.set)
         vbar.pack(side="right", fill="y")
@@ -1491,20 +1443,10 @@ class App(tk.Tk):
     def _build_ui(self):
         top = ttk.Frame(self)
         top.pack(fill="x", padx=8, pady=(8, 0))
-        self._btn(top, text="~ Собрать ~", command=self.run_build,
-                  tooltip="Собрать все включённые изображения в единую сетку").pack(side="left")
-        ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=10)
         self._btn(top, text="Открыть входную папку", command=self.open_folder,
                   tooltip="Открыть папку с исходными файлами").pack(side="left")
         self._btn(top, text="Открыть выходной файл", command=self.open_output_file,
                   tooltip="Открыть файл в программе по-умолчанию").pack(side="left")
-        ttk.Separator(top, orient="vertical").pack(side="left", fill="y", padx=10)
-        self._btn(top, text="Светлая/Тёмная тема", command=self._toggle_theme, 
-                  tooltip="Сменить тему оформления интерфейса").pack(side="left")
-        self._btn(top, text="Сброс настроек", command=self.reset_settings,
-                  tooltip="Вернуть все параметры к значениям по умолчанию").pack(side="left")
-        self._btn(top, text="Выход", command=self._on_close,
-                  tooltip="Сохранить настройки и закрыть программу").pack(side="left")
 
         paned = ttk.PanedWindow(self, orient="horizontal")
         paned.pack(fill="both", expand=True, padx=8, pady=8)
@@ -1531,17 +1473,16 @@ class App(tk.Tk):
         self._build_preview_panel(right)
         self.nb.select(0)
 
-        for var in (self.font_size_var, self.font_size_scale_var, self.gap_var,
-                    self.padding_var, self.line_space_var, self.ratio_var,
-                    self.cols_var, self.sort_var, self.show_labels_var,
-                    self.bg_var, self.text_var, self.font_path_var,
-                    self.random_bg_color_var, self.img_align_x_var, self.img_align_y_var,
-                    self.label_pos_var, self.label_align_var, self.size_mode_var,
-                    self.font_bold_var, self.font_italic_var, self.font_underline_var):
-            var.trace_add("write", lambda *_: self.schedule_preview())
+        for key, (_default, flags) in SETTINGS.items():
+            if flags & PREVIEW:
+                _trace_write(self.v[key], lambda *_: self.schedule_preview())
 
-        self.auto_preview_var.trace_add(
-            "write", lambda *_: self._on_auto_preview_toggle())
+        _trace_write(self.v["auto_preview_update"], lambda *_: self._on_auto_preview_toggle())
+        _trace_write(self.v["ui_font_size"], lambda *_: self._on_ui_font_change())
+        _trace_write(self.v["verbose_log"], lambda *_: self._on_verbose_toggle())
+        for var in (self.v["output_file"], self.v["output_dir"],
+                    self.v["output_counter"], self.v["input_folder"]):
+            _trace_write(var, lambda *_: self._update_output_hint())
 
     # --- Вкладка "Файлы" ---
 
@@ -1550,24 +1491,46 @@ class App(tk.Tk):
         row = ttk.Frame(t)
         row.pack(fill="x", padx=8, pady=6)
         ttk.Label(row, text="Входная папка:").pack(side="left")
-        ttk.Entry(row, textvariable=self.input_folder_var).pack(
+        ttk.Entry(row, textvariable=self.v["input_folder"]).pack(
             side="left", fill="x", expand=True, padx=6)
         self._btn(row, text="Обзор", command=self.pick_folder,
                   tooltip="Выбрать входную папку").pack(side="left")
         self._btn(row, text="Обновить список файлов", command=self.refresh_files,
                   tooltip="Перечитать папку").pack(side="left", padx=6)
 
-        row2 = ttk.Frame(t)
-        row2.pack(fill="x", padx=8, pady=(0, 6))
-        ttk.Label(row2, text="Выходной файл:").pack(side="left")
-        ttk.Entry(row2, textvariable=self.output_file_var, width=32).pack(side="left", padx=6)
-        ttk.Label(row2, text=" и папка:").pack(side="left")
-        ttk.Entry(row2, textvariable=self.output_dir_var).pack(
-            side="left", fill="x", expand=True, padx=6)
-        self._btn(row2, text="Обзор", command=self.pick_output_dir,
+        f_out = ttk.LabelFrame(t, text="Выходной файл", style="Accent.TLabelframe")
+        f_out.pack(fill="x", padx=8, pady=(0, 6))
+        f_out.columnconfigure(1, weight=1)
+
+        ttk.Label(f_out, text="Имя файла:").grid(row=0, column=0, sticky="w", padx=(8, 0))
+        ttk.Entry(f_out, textvariable=self.v["output_file"]).grid(
+            row=0, column=1, sticky="ew", padx=6, pady=2)
+        box = ttk.Frame(f_out)
+        box.grid(row=0, column=2, sticky="w", padx=(0, 8))
+        ttk.Label(box, text="Счётчик [C]:").pack(side="left")
+        self.counter_spin = Spinbox(box, from_=0, to=999999, width=7,
+                                        textvariable=self.v["output_counter"])
+        self.counter_spin.pack(side="left", padx=(6, 0))
+        ToolTip(self.counter_spin,
+                    "Номер подставляется вместо [C] в имени файла: 01, 02, …")
+
+        ttk.Label(f_out, text="Папка:").grid(row=1, column=0, sticky="w", padx=(8, 0))
+        ttk.Entry(f_out, textvariable=self.v["output_dir"]).grid(
+            row=1, column=1, sticky="ew", padx=6, pady=2)
+        box = ttk.Frame(f_out)
+        box.grid(row=1, column=2, sticky="w", padx=(0, 8))
+        self._btn(box, text="Обзор", command=self.pick_output_dir,
                   tooltip="Выбрать папку для сохранения").pack(side="left")
-        self._btn(row2, text="Сброс", command=self.clear_output_dir,
-                  tooltip="Сохранять рядом с исходными").pack(side="left", padx=6)
+        self._btn(box, text="Как входная", command=self.clear_output_dir,
+                  tooltip="Очистить поле и сохранять во входную папку"
+                  ).pack(side="left", padx=(6, 0))
+
+        self.output_hint_var = tk.StringVar(value="")
+        hint = ttk.Label(f_out, textvariable=self.output_hint_var, justify="left")
+        hint.grid(row=2, column=0, columnspan=3, sticky="ew", padx=8, pady=(2, 6))
+        hint.bind("<Configure>",
+                  lambda e: e.widget.configure(wraplength=max(100, e.width - 4)))
+        self._update_output_hint()
 
         row3 = ttk.Frame(t)
         row3.pack(fill="x", padx=8, pady=(0, 6))
@@ -1631,7 +1594,7 @@ class App(tk.Tk):
 
     # --- Операции со списком ---
 
-    def _selected_indices(self) -> List[int]:
+    def _selected_indices(self) -> list:
         paths = list(self.tree.get_children())
         idx = {p: i for i, p in enumerate(paths)}
         sel = sorted(idx[p] for p in self.tree.selection() if p in idx)
@@ -1747,7 +1710,7 @@ class App(tk.Tk):
         paths.pop(src_i)
         paths.insert(dst_i, self._drag_start_iid)
         self._apply_order(paths)
-        self.tree.selection_set(self._drag_start_iid)
+        self.tree.selection_set((self._drag_start_iid,))
 
     def _tree_double_click(self, event):
         region = self.tree.identify_region(event.x, event.y)
@@ -1769,7 +1732,7 @@ class App(tk.Tk):
             else:
                 os.system('xdg-open "{}"'.format(path))
         except Exception as e:
-            messagebox.showerror("Ошибка", str(e))
+            self._show_error("Файлы", "не удалось открыть {}: {}".format(path, e))
 
     # --- Inline-переименование ---
 
@@ -1788,7 +1751,7 @@ class App(tk.Tk):
         self._hide_hover()
 
         self._rename_saved_selection = list(self.tree.selection())
-        self.tree.selection_remove(*self._rename_saved_selection)
+        self.tree.selection_remove(self._rename_saved_selection)
 
         bbox = self.tree.bbox(path, column="#2")
         if not bbox:
@@ -1836,7 +1799,7 @@ class App(tk.Tk):
         except Exception:
             return "#000000"
 
-    def _restore_selection(self, saved: List[str]):
+    def _restore_selection(self, saved: list):
         valid = [p for p in saved if self.tree.exists(p)]
         if valid:
             self.tree.selection_set(valid)
@@ -1871,7 +1834,7 @@ class App(tk.Tk):
 
         bad = set('<>:"/\\|?*')
         if any(c in bad for c in new_name) or new_name in (".", ".."):
-            messagebox.showerror("Переименование", "Недопустимое имя файла.")
+            self._show_error("Переименование", "недопустимое имя файла: {}".format(new_name))
             self._restore_selection(saved_sel)
             return
 
@@ -1887,15 +1850,14 @@ class App(tk.Tk):
             self._restore_selection(saved_sel)
             return
         if os.path.exists(new_path):
-            messagebox.showerror("Переименование",
-                                 "Файл с таким именем уже существует:\n{}".format(new_name))
+            self._show_error("Переименование",
+                             "файл с таким именем уже существует:\n{}".format(new_name))
             self._restore_selection(saved_sel)
             return
         try:
             os.rename(item.path, new_path)
         except Exception as e:
-            messagebox.showerror("Переименование",
-                                 "Не удалось переименовать:\n{}".format(e))
+            self._show_error("Переименование", "не удалось переименовать:\n{}".format(e))
             self._restore_selection(saved_sel)
             return
 
@@ -1911,13 +1873,13 @@ class App(tk.Tk):
             idx = self.tree.index(old_path)
             self.tree.delete(old_path)
             self.tree.insert("", idx, iid=new_path,
-                             values=(" ", item.name, "", "", "🔍"))
+                             values=(" ", item.name, "", "", ZOOM_ICON))
             self._update_tree_row(item)
-            self.tree.selection_set(new_path)
+            self.tree.selection_set((new_path,))
             self.tree.focus(new_path)
             self.tree.see(new_path)
 
-        self.log("Переименовано: {} -> {}".format(os.path.basename(old_path), new_name))
+        self.log("Файлы: переименован {} -> {}".format(os.path.basename(old_path), new_name))
         self.schedule_preview(force=True)
 
     def _cancel_rename(self):
@@ -1938,7 +1900,7 @@ class App(tk.Tk):
     def delete_selected_files(self):
         sel = list(self.tree.selection())
         if not sel:
-            messagebox.showinfo("Удаление", "Ничего не выделено.")
+            self._show_info("Удаление", "ничего не выделено", LOG_WARN)
             return
         if self._rename_entry is not None:
             self._commit_rename()
@@ -1974,13 +1936,10 @@ class App(tk.Tk):
         self._update_files_count()
         self.schedule_preview(force=True)
 
+        self.log("Файлы: удалено с диска: {}".format(deleted))
         if errors:
-            messagebox.showerror(
-                "Удаление",
-                "Удалено: {}.\nОшибки:\n{}".format(deleted, "\n".join(errors))
-            )
-        else:
-            self.log("Удалено с диска: {} файл(ов).".format(deleted))
+            self._show_error("Удаление", "удалено: {}, ошибки:\n{}".format(
+                deleted, "\n".join(errors)))
 
     # --- Вставка из буфера в файл---
     def _grab_clipboard_image(self):
@@ -1990,7 +1949,7 @@ class App(tk.Tk):
             try:
                 im = ImageGrab.grabclipboard()
             except Exception as e:
-                self.log("ImageGrab: {}".format(e))
+                self.log("Буфер: ImageGrab: {}".format(e), LOG_WARN)
                 im = None
             if isinstance(im, Image.Image):
                 return im
@@ -1998,7 +1957,7 @@ class App(tk.Tk):
                 for p in im:
                     if isinstance(p, str) and p.lower().endswith(IMAGE_EXTS):
                         try:
-                            with Image.open(p) as f:
+                            with _open_image(p) as f:
                                 return f.convert("RGBA").copy()
                         except Exception:
                             pass
@@ -2022,16 +1981,14 @@ class App(tk.Tk):
 
     def paste_from_clipboard(self):
         """Сохраняет изображение из буфера в clipboard_image.png (с автосчётчиком) и обновляет список."""
-        folder = self.input_folder_var.get()
+        folder = self.v["input_folder"].get()
         if not os.path.isdir(folder):
-            messagebox.showerror("Вставка из буфера",
-                                 "Входная папка не найдена:\n{}".format(folder))
+            self._show_error("Буфер", "входная папка не найдена:\n{}".format(folder))
             return
 
         im = self._grab_clipboard_image()
         if im is None:
-            messagebox.showinfo("Вставка из буфера",
-                                "В буфере обмена нет изображения.")
+            self._show_info("Буфер", "в буфере обмена нет изображения", LOG_WARN)
             return
 
         out_path = os.path.join(folder, "clipboard_image.png")
@@ -2046,8 +2003,7 @@ class App(tk.Tk):
         try:
             im.save(out_path, "PNG")
         except Exception as e:
-            messagebox.showerror("Вставка из буфера",
-                                 "Не удалось сохранить файл:\n{}".format(e))
+            self._show_error("Буфер", "не удалось сохранить файл:\n{}".format(e))
             return
 
         try:
@@ -2059,7 +2015,7 @@ class App(tk.Tk):
         except Exception:
             pass
 
-        self.log("Вставлено из буфера: {} ({}x{})".format(out_path, w, h))
+        self.log("Буфер: сохранён {} ({}x{})".format(out_path, w, h))
         self.refresh_files()
 
     # --- Hover-превью ---
@@ -2109,10 +2065,8 @@ class App(tk.Tk):
         win.geometry("{}x{}+{}+{}".format(w, h, x, y))
         frame = tk.Frame(win, bd=1, relief="solid", bg="#222")
         frame.pack(fill="both", expand=True)
-        lbl = tk.Label(frame, image=self._hover_photo, bd=0, bg="#222")
-        lbl.pack()
+        tk.Label(frame, image=self._hover_photo, bd=0, bg="#222").pack()
         self._hover_win = win
-        self._hover_label = lbl
 
     def _hide_hover(self, keep_path=False):
         if self._hover_job is not None:
@@ -2127,7 +2081,6 @@ class App(tk.Tk):
             except Exception:
                 pass
             self._hover_win = None
-            self._hover_label = None
         self._hover_photo = None
         if not keep_path:
             self._hover_current_path = None
@@ -2143,11 +2096,11 @@ class App(tk.Tk):
         row = ttk.Frame(f_grid)
         row.pack(fill="x", padx=8, pady=4)
         ttk.Label(row, text="Столбцов (0 = авто):").pack(side="left")
-        ttk.Spinbox(row, from_=0, to=30, width=5,
-                    textvariable=self.cols_var).pack(side="left", padx=6)
+        Spinbox(row, from_=0, to=30, width=5,
+                    textvariable=self.v["force_cols"]).pack(side="left", padx=6)
         ttk.Label(row, text="Форма сетки (1.0 = квадрат):").pack(side="left", padx=(16, 0))
-        ttk.Spinbox(row, from_=0.2, to=5.0, increment=0.1, width=6,
-                    textvariable=self.ratio_var).pack(side="left", padx=6)
+        Spinbox(row, from_=0.2, to=5.0, increment=0.1, width=6,
+                    textvariable=self.v["target_ratio"]).pack(side="left", padx=6)
 
         row_sz = ttk.Frame(f_grid)
         row_sz.pack(fill="x", padx=8, pady=(0, 6))
@@ -2155,7 +2108,7 @@ class App(tk.Tk):
         for txt, val in (("Оригинальный", "orig"),
                          ("По наибольшей", "max"),
                          ("По наименьшей", "min")):
-            ttk.Radiobutton(row_sz, text=txt, variable=self.size_mode_var,
+            ttk.Radiobutton(row_sz, text=txt, variable=self.v["size_mode"],
                             value=val, command=self.schedule_preview
                             ).pack(side="left", padx=4)
 
@@ -2164,9 +2117,9 @@ class App(tk.Tk):
         row = ttk.Frame(f_sort)
         row.pack(fill="x", padx=8, pady=4)
         ttk.Label(row, text="Сортировка по именам:").pack(side="left")
-        ttk.Radiobutton(row, text="А->Я", variable=self.sort_var,
+        ttk.Radiobutton(row, text="А->Я", variable=self.v["sort_key"],
                         value="name", command=self.refresh_files).pack(side="left", padx=6)
-        ttk.Radiobutton(row, text="Я->А", variable=self.sort_var,
+        ttk.Radiobutton(row, text="Я->А", variable=self.v["sort_key"],
                         value="name_rev", command=self.refresh_files).pack(side="left", padx=6)
 
         f_img = ttk.LabelFrame(t, text="Картинки и отступы", style="Accent.TLabelframe")
@@ -2176,25 +2129,25 @@ class App(tk.Tk):
         row.pack(fill="x", padx=8, pady=4)
         ttk.Label(row, text="По горизонтали:").pack(side="left")
         for txt, val in (("Лево", "left"), ("Центр", "center"), ("Право", "right")):
-            ttk.Radiobutton(row, text=txt, variable=self.img_align_x_var,
+            ttk.Radiobutton(row, text=txt, variable=self.v["img_align_x"],
                             value=val).pack(side="left", padx=4)
 
         row2 = ttk.Frame(f_img)
         row2.pack(fill="x", padx=8, pady=4)
         ttk.Label(row2, text="По вертикали:").pack(side="left")
         for txt, val in (("Верх", "top"), ("Центр", "center"), ("Низ", "bottom")):
-            ttk.Radiobutton(row2, text=txt, variable=self.img_align_y_var,
+            ttk.Radiobutton(row2, text=txt, variable=self.v["img_align_y"],
                             value=val).pack(side="left", padx=4)
 
         row3 = ttk.Frame(f_img)
         row3.pack(fill="x", padx=8, pady=(6, 4))
         ttk.Label(row3, text="Отступ между картинками:").pack(side="left")
-        ttk.Spinbox(row3, from_=0, to=10000, width=5,
-                    textvariable=self.gap_var).pack(side="left", padx=6)
+        Spinbox(row3, from_=0, to=10000, width=5,
+                    textvariable=self.v["gap"]).pack(side="left", padx=6)
         ttk.Label(row3, text="px").pack(side="left")
         ttk.Label(row3, text="Вокруг картинки в ячейке:").pack(side="left", padx=(16, 0))
-        ttk.Spinbox(row3, from_=0, to=10000, width=5,
-                    textvariable=self.padding_var).pack(side="left", padx=6)
+        Spinbox(row3, from_=0, to=10000, width=5,
+                    textvariable=self.v["padding"]).pack(side="left", padx=6)
         ttk.Label(row3, text="px").pack(side="left")
 
         f_labels = ttk.LabelFrame(t, text="Подписи", style="Accent.TLabelframe")
@@ -2203,7 +2156,7 @@ class App(tk.Tk):
         row_sl = ttk.Frame(f_labels)
         row_sl.pack(fill="x", padx=8, pady=(6, 4))
         ttk.Checkbutton(row_sl, text="Показывать подписи (имя файла без расширения)",
-                        variable=self.show_labels_var,
+                        variable=self.v["show_labels"],
                         command=self._on_show_labels_toggle).pack(side="left")
 
         f_font = ttk.LabelFrame(f_labels, text="Шрифт", style="Accent.TLabelframe")
@@ -2212,7 +2165,7 @@ class App(tk.Tk):
         rowf = ttk.Frame(f_font)
         rowf.pack(fill="x", padx=8, pady=4)
         ttk.Label(rowf, text="Файл шрифта:").pack(side="left")
-        ttk.Entry(rowf, textvariable=self.font_path_var).pack(
+        ttk.Entry(rowf, textvariable=self.v["font_path"]).pack(
             side="left", fill="x", expand=True, padx=6)
         ttk.Button(rowf, text="Выбрать", command=self.pick_font).pack(side="left")
         ttk.Button(rowf, text="Встроенный",
@@ -2220,25 +2173,22 @@ class App(tk.Tk):
 
         self.font_hint_var = tk.StringVar(value="")
         ttk.Label(f_font, textvariable=self.font_hint_var,
-                  foreground="#555").pack(anchor="w", padx=8)
+                  style="Hint.TLabel").pack(anchor="w", padx=8)
 
         rowf2 = ttk.Frame(f_font)
         rowf2.pack(fill="x", padx=8, pady=4)
         ttk.Label(rowf2, text="Размер:").pack(side="left")
-        ttk.Spinbox(rowf2, from_=1, to=1024, width=5,
-                    textvariable=self.font_size_var).pack(side="left", padx=6)
-        ttk.Label(rowf2, text="Множитель размера:").pack(side="left", padx=(16, 0))
-        ttk.Spinbox(rowf2, from_=1, to=1024, width=5,
-                    textvariable=self.font_size_scale_var).pack(side="left", padx=6)
+        Spinbox(rowf2, from_=1, to=1024, width=5,
+                    textvariable=self.v["font_size"]).pack(side="left", padx=6)
 
         rows = ttk.Frame(f_font)
         rows.pack(fill="x", padx=8, pady=(0, 6))
         ttk.Checkbutton(rows, text="Жирный",
-                        variable=self.font_bold_var).pack(side="left", padx=(0, 12))
+                        variable=self.v["font_bold"]).pack(side="left", padx=(0, 12))
         ttk.Checkbutton(rows, text="Курсив",
-                        variable=self.font_italic_var).pack(side="left", padx=(0, 12))
+                        variable=self.v["font_italic"]).pack(side="left", padx=(0, 12))
         ttk.Checkbutton(rows, text="Подчёркнутый",
-                        variable=self.font_underline_var).pack(side="left")
+                        variable=self.v["font_underline"]).pack(side="left")
 
         f_label_pos = ttk.LabelFrame(f_labels, text="Положение подписи", style="Accent.TLabelframe")
         f_label_pos.pack(fill="x", padx=8, pady=(4, 6))
@@ -2248,7 +2198,7 @@ class App(tk.Tk):
         ttk.Label(row_pos, text="Относительно картинки:").pack(side="left")
         for txt, val in (("Снизу", "bottom"), ("Сверху", "top"),
                          ("Слева", "left"), ("Справа", "right")):
-            ttk.Radiobutton(row_pos, text=txt, variable=self.label_pos_var,
+            ttk.Radiobutton(row_pos, text=txt, variable=self.v["label_position"],
                             value=val, command=self._update_label_align_ui
                             ).pack(side="left", padx=4)
 
@@ -2261,8 +2211,8 @@ class App(tk.Tk):
         row_ls = ttk.Frame(f_label_pos)
         row_ls.pack(fill="x", padx=8, pady=(0, 6))
         ttk.Label(row_ls, text="Отступ между строками текста:").pack(side="left")
-        ttk.Spinbox(row_ls, from_=0, to=10000, width=5,
-                    textvariable=self.line_space_var).pack(side="left", padx=6)
+        Spinbox(row_ls, from_=0, to=10000, width=5,
+                    textvariable=self.v["line_spacing"]).pack(side="left", padx=6)
         ttk.Label(row_ls, text="px").pack(side="left")
 
         f_colors = ttk.LabelFrame(t, text="Цвета", style="Accent.TLabelframe")
@@ -2271,52 +2221,50 @@ class App(tk.Tk):
         row = ttk.Frame(f_colors)
         row.pack(fill="x", padx=8, pady=4)
         ttk.Label(row, text="Фон:").pack(side="left")
-        self.bg_swatch = tk.Label(row, width=3, relief="solid", bd=1, bg=self.bg_var.get())
+        self.bg_swatch = tk.Label(row, width=3, relief="solid", bd=1, bg=self.v["bg_color"].get())
         self.bg_swatch.pack(side="left", padx=6)
         self.bg_pick_btn = ttk.Button(
             row, text="Выбрать",
-            command=lambda: self.pick_color(self.bg_var, self.bg_swatch))
+            command=lambda: self.pick_color(self.v["bg_color"], self.bg_swatch))
         self.bg_pick_btn.pack(side="left")
         ttk.Label(row, text="Текст:").pack(side="left", padx=(16, 0))
-        self.text_swatch = tk.Label(row, width=3, relief="solid", bd=1, bg=self.text_var.get())
+        self.text_swatch = tk.Label(row, width=3, relief="solid", bd=1, bg=self.v["text_color"].get())
         self.text_swatch.pack(side="left", padx=6)
         ttk.Button(row, text="Выбрать",
-                   command=lambda: self.pick_color(self.text_var, self.text_swatch)
+                   command=lambda: self.pick_color(self.v["text_color"], self.text_swatch)
                    ).pack(side="left")
 
         row2 = ttk.Frame(f_colors)
         row2.pack(fill="x", padx=8, pady=(0, 6))
         ttk.Checkbutton(
             row2, text="Случайный пастельный фон при каждой сборке",
-            variable=self.random_bg_color_var,
+            variable=self.v["random_bg_color"],
             command=self._on_random_bg_toggle
         ).pack(side="left")
         ttk.Button(row2, text="Обновить цвет",
                    command=self._regen_random_bg).pack(side="left", padx=8)
 
+        self.label_option_frames = (f_font, f_label_pos)
         self._update_label_align_ui()
+        self._on_show_labels_toggle()
         self._on_random_bg_toggle()
         self._update_font_hint()
 
-        self.bg_var.trace_add("write",
-                              lambda *_: self.bg_swatch.configure(bg=self.bg_var.get()))
-        self.text_var.trace_add("write",
-                                lambda *_: self.text_swatch.configure(bg=self.text_var.get()))
+        _trace_write(self.v["bg_color"], lambda *_: self.bg_swatch.configure(bg=self.v["bg_color"].get()))
+        _trace_write(self.v["text_color"], lambda *_: self.text_swatch.configure(bg=self.v["text_color"].get()))
     
     def _on_show_labels_toggle(self):
-        state = "normal" if self.show_labels_var.get() else "disabled"
-        for w in (self.font_path_entry, self.font_pick_btn, self.font_emb_btn,
-                  self.font_size_spin, self.font_scale_spin,
-                  self.bold_chk, self.italic_chk, self.underline_chk,
-                  self.label_align_holder):
-            try:
-                w.configure(state=state)
-            except Exception:
-                pass
+        state = ["!disabled"] if self.v["show_labels"].get() else ["disabled"]
+        stack = list(self.label_option_frames)
+        while stack:
+            w = stack.pop()
+            stack.extend(w.winfo_children())
+            if isinstance(w, ttk.Widget):
+                w.state(state)
         self.schedule_preview()
- 
+
     def _update_label_align_ui(self):
-        pos = self.label_pos_var.get()
+        pos = self.v["label_position"].get()
         for w in self.label_align_holder.winfo_children():
             w.destroy()
         if pos in ("bottom", "top"):
@@ -2325,11 +2273,12 @@ class App(tk.Tk):
             opts = (("Верх", "left"), ("Центр", "center"), ("Низ", "right"))
         for txt, val in opts:
             ttk.Radiobutton(self.label_align_holder, text=txt,
-                            variable=self.label_align_var, value=val
+                            variable=self.v["label_align"], value=val,
+                            state="normal" if self.v["show_labels"].get() else "disabled"
                             ).pack(side="left", padx=4)
 
     def _update_font_hint(self):
-        p = self.font_path_var.get()
+        p = self.v["font_path"].get()
         if not p:
             if self._embedded_font_bytes:
                 kb = len(self._embedded_font_bytes) / 1024
@@ -2341,21 +2290,21 @@ class App(tk.Tk):
             self.font_hint_var.set("Шрифт не найден — используется встроенный.")
 
     def use_embedded_font(self):
-        self.font_path_var.set("")
+        self.v["font_path"].set("")
         self._configure_renderer()
         self._update_font_hint()
 
     def _on_random_bg_toggle(self):
-        if self.random_bg_color_var.get():
+        if self.v["random_bg_color"].get():
             self.bg_pick_btn.configure(state="disabled")
             self.bg_swatch.configure(bg="#F0F0F0")
         else:
             self.bg_pick_btn.configure(state="normal")
-            self.bg_swatch.configure(bg=self.bg_var.get())
+            self.bg_swatch.configure(bg=self.v["bg_color"].get())
         self.schedule_preview()
 
     def _on_auto_preview_toggle(self):
-        if bool(self.auto_preview_var.get()):
+        if bool(self.v["auto_preview_update"].get()):
             self.schedule_preview()
         else:
             if self._preview_job is not None:
@@ -2380,10 +2329,10 @@ class App(tk.Tk):
         p = filedialog.askopenfilename(
             title="Выберите TTF/OTF шрифт",
             filetypes=[("Шрифты", "*.ttf *.ttc *.otf"), ("Все файлы", "*.*")],
-            initialdir=os.path.dirname(self.font_path_var.get()) or os.getcwd(),
+            initialdir=os.path.dirname(self.v["font_path"].get()) or os.getcwd(),
         )
         if p:
-            self.font_path_var.set(p)
+            self.v["font_path"].set(p)
             self._configure_renderer()
             self._update_font_hint()
 
@@ -2392,21 +2341,42 @@ class App(tk.Tk):
     def _build_settings_tab(self):
         t = self._make_scrollable(self.tab_settings)
 
+        f_ui = ttk.LabelFrame(t, text="Интерфейс", style="Accent.TLabelframe")
+        f_ui.pack(fill="x", padx=8, pady=6)
+        row_u1 = ttk.Frame(f_ui)
+        row_u1.pack(fill="x", padx=8, pady=4)
+        ttk.Label(row_u1, text="Размер шрифта интерфейса:").pack(side="left")
+        Spinbox(row_u1, from_=UI_FONT_MIN, to=UI_FONT_MAX, width=5,
+                    textvariable=self.v["ui_font_size"]).pack(side="left", padx=6)
+        ttk.Label(row_u1, text="пт").pack(side="left")
+        row_u2 = ttk.Frame(f_ui)
+        row_u2.pack(fill="x", padx=8, pady=4)
+        self._btn(row_u2, text="Светлая/Тёмная тема", command=self._toggle_theme,
+                  tooltip="Сменить тему оформления интерфейса").pack(side="left")
+        self._btn(row_u2, text="Сброс настроек", command=self.reset_settings,
+                  tooltip="Вернуть параметры по умолчанию (кроме путей и темы)"
+                  ).pack(side="left", padx=6)
+
+        f_log = ttk.LabelFrame(t, text="Журнал", style="Accent.TLabelframe")
+        f_log.pack(fill="x", padx=8, pady=6)
+        ttk.Checkbutton(f_log, text="Подробное логирование",
+                        variable=self.v["verbose_log"]).pack(anchor="w", padx=8, pady=4)
+
         f_prev = ttk.LabelFrame(t, text="Предпросмотр", style="Accent.TLabelframe")
         f_prev.pack(fill="x", padx=8, pady=6)
         row_p1 = ttk.Frame(f_prev)
         row_p1.pack(fill="x", padx=8, pady=4)
         ttk.Checkbutton(row_p1,
                         text="Автоматическое обновление предпросмотра",
-                        variable=self.auto_preview_var).pack(side="left")
+                        variable=self.v["auto_preview_update"]).pack(side="left")
 
         row_p2 = ttk.Frame(f_prev)
         row_p2.pack(fill="x", padx=8, pady=4)
         ttk.Label(row_p2,
                   text="Максимальный размер стороны рендера предпросмотра:"
                   ).pack(side="left")
-        ttk.Spinbox(row_p2, from_=16, to=8192, increment=64, width=7,
-                    textvariable=self.preview_max_size_var).pack(side="left", padx=6)
+        Spinbox(row_p2, from_=16, to=8192, increment=64, width=7,
+                    textvariable=self.v["preview_max_size"]).pack(side="left", padx=6)
         ttk.Label(row_p2, text="px").pack(side="left")
 
         row_p3 = ttk.Frame(f_prev)
@@ -2414,8 +2384,8 @@ class App(tk.Tk):
         ttk.Label(row_p3,
                   text="Максимальный размер стороны миниатюры превью:"
                   ).pack(side="left")
-        ttk.Spinbox(row_p3, from_=16, to=2048, increment=16, width=7,
-                    textvariable=self.thumbnail_max_size_var).pack(side="left", padx=6)
+        Spinbox(row_p3, from_=16, to=2048, increment=16, width=7,
+                    textvariable=self.v["thumbnail_max_size"]).pack(side="left", padx=6)
         ttk.Label(row_p3, text="px").pack(side="left")
 
         f_out = ttk.LabelFrame(t, text="Выходной файл", style="Accent.TLabelframe")
@@ -2425,16 +2395,16 @@ class App(tk.Tk):
         ttk.Label(row_o1,
                   text="Максимальный размер выходного файла (0 = авто):"
                   ).pack(side="left")
-        ttk.Spinbox(row_o1, from_=0, to=10000, width=8,
-                    textvariable=self.output_max_megapixels_var).pack(side="left", padx=6)
+        Spinbox(row_o1, from_=0, to=10000, width=8,
+                    textvariable=self.v["output_max_megapixels"]).pack(side="left", padx=6)
         ttk.Label(row_o1, text="Мп").pack(side="left")
 
         row_o2 = ttk.Frame(f_out)
         row_o2.pack(fill="x", padx=8, pady=4)
         ttk.Label(row_o2,
                   text="Авто-лимит: {} Мп, хард-лимит: {} Мп".format(
-                      AUTO_PIXEL_LIMIT // 1_000_000, HARD_PIXEL_LIMIT // 1_000_000),
-                  foreground="#555").pack(side="left", padx=8)
+                      AUTO_PIXEL_LIMIT // 1000000, HARD_PIXEL_LIMIT // 1000000),
+                  style="Hint.TLabel").pack(side="left", padx=8)
 
     # --- Панель предпросмотра ---
 
@@ -2449,13 +2419,13 @@ class App(tk.Tk):
                   command=lambda: self.schedule_preview(delay=0, force=True),
                   tooltip="Пересобрать предпросмотр").pack(side="left", padx=6)
         self.preview_busy_var = tk.StringVar(value="")
-        self.preview_busy_label = ttk.Label(row, textvariable=self.preview_busy_var,
-                  foreground="#a00")
-        self.preview_busy_label.pack(side="right")
+        ttk.Label(row, textvariable=self.preview_busy_var,
+                  style="Busy.TLabel").pack(side="right")
 
         frame = ttk.Frame(header)
         frame.pack(fill="both", expand=True, padx=6, pady=6)
-        self.preview_canvas = tk.Canvas(frame, bg="#888", highlightthickness=0)
+        self.preview_canvas = tk.Canvas(frame, highlightthickness=0)
+        self._canvases.append(self.preview_canvas)
         self.preview_canvas.pack(side="left", fill="both", expand=True)
         self.preview_canvas.bind("<Configure>", lambda e: self._render_preview_image())
 
@@ -2464,40 +2434,82 @@ class App(tk.Tk):
     def _build_log_tab(self):
         frame = ttk.Frame(self.tab_log)
         frame.pack(fill="both", expand=True, padx=8, pady=8)
-        self.log_text = tk.Text(frame, wrap="word")
+        self.log_text = tk.Text(frame, wrap="word", font="TkFixedFont",
+                                state="disabled")
         bar = ttk.Scrollbar(frame, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         self.log_text.pack(side="left", fill="both", expand=True)
+        # чтобы выделенный текст можно было скопировать (Ctrl+C)
+        self.log_text.bind("<Button-1>", lambda e: self.log_text.focus_set())
 
-    def log(self, msg):
-        self.log_text.insert("end", msg + "\n")
-        self.log_text.see("end")
+    def log(self, msg, level=LOG_INFO):
+        """Единая точка записи в журнал. Вызывать только из главного потока."""
+        self._log_records.append((level, msg))
+        del self._log_records[:-LOG_MAX_RECORDS]
+        if level != LOG_DEBUG or self.v["verbose_log"].get():
+            self._log_write([(level, msg)])
 
-    def _log_threadsafe(self, msg):
-        self.after(0, lambda: self.log(msg))
+    def _log_write(self, records):
+        if not hasattr(self, "log_text"):
+            return
+        try:
+            self.log_text.configure(state="normal")
+            for level, msg in records:
+                self.log_text.insert("end", "[{}] {}\n".format(level, msg), level)
+            self.log_text.configure(state="disabled")
+            self.log_text.see("end")
+        except tk.TclError:
+            pass
+
+    def _on_verbose_toggle(self):
+        verbose = bool(self.v["verbose_log"].get())
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+        self._log_write([r for r in self._log_records
+                         if verbose or r[0] != LOG_DEBUG])
+        self.log("Журнал: подробное логирование {}".format(
+            "включено" if verbose else "выключено"))
+
+    def _log_threadsafe(self, msg, level=LOG_INFO):
+        self.after(0, self.log, msg, level)
+
+    def _show_error(self, section, text):
+        self.log("{}: {}".format(section, text), LOG_ERROR)
+        messagebox.showerror(section, text[:1].upper() + text[1:])
+
+    def _show_info(self, section, text, level=LOG_INFO):
+        self.log("{}: {}".format(section, text), level)
+        messagebox.showinfo(section, text[:1].upper() + text[1:])
+
+    def report_callback_exception(self, exc, value, tb):
+        """Необработанные ошибки интерфейса (в .pyw нет консоли) — в журнал."""
+        self.log("Программа: {}: {}".format(exc.__name__, value), LOG_ERROR)
+        self.log("Программа: {}".format(
+            "".join(traceback.format_exception(exc, value, tb)).rstrip()), LOG_DEBUG)
 
     # --- Файлы ---
 
     def pick_folder(self):
-        d = filedialog.askdirectory(initialdir=self.input_folder_var.get())
+        d = filedialog.askdirectory(initialdir=self.v["input_folder"].get())
         if d:
-            self.input_folder_var.set(d)
+            self.v["input_folder"].set(d)
             self.refresh_files()
 
     def pick_output_dir(self):
         d = filedialog.askdirectory(
-            initialdir=self.output_dir_var.get() or self.input_folder_var.get())
+            initialdir=self.v["output_dir"].get() or self.v["input_folder"].get())
         if d:
-            self.output_dir_var.set(d)
+            self.v["output_dir"].set(d)
 
     def clear_output_dir(self):
-        self.output_dir_var.set("")
+        self.v["output_dir"].set("")
 
     def refresh_files(self):
-        folder = self.input_folder_var.get()
+        folder = self.v["input_folder"].get()
         if not os.path.isdir(folder):
-            self.log("Папка не найдена: {}".format(folder))
+            self.log("Файлы: папка не найдена: {}".format(folder), LOG_ERROR)
             return
 
         self._files_ready = False
@@ -2516,15 +2528,19 @@ class App(tk.Tk):
         try:
             names = [f for f in os.listdir(folder) if f.lower().endswith(IMAGE_EXTS)]
         except Exception as e:
-            self.log("Ошибка чтения папки: {}".format(e))
+            self.log("Файлы: ошибка чтения папки: {}".format(e), LOG_ERROR)
             return
 
-        out_name = self.output_file_var.get()
-        out_dir = self.output_dir_var.get()
-        if out_name and (not out_dir or os.path.abspath(out_dir) == os.path.abspath(folder)):
-            names = [f for f in names if f != out_name]
+        out_dir = self.v["output_dir"].get().strip()
+        if not out_dir or os.path.abspath(out_dir) == os.path.abspath(folder):
+            mask = self._output_name_regex()
+            skipped = [f for f in names if mask.match(f)]
+            names = [f for f in names if not mask.match(f)]
+            if skipped:
+                self.log("Файлы: выходные файлы не включены в список: {}".format(
+                    ", ".join(sorted(skipped))), LOG_DEBUG)
 
-        names.sort(reverse=(self.sort_var.get() == "name_rev"))
+        names.sort(reverse=(self.v["sort_key"].get() == "name_rev"))
 
         for name in names:
             path = os.path.join(folder, name)
@@ -2532,35 +2548,38 @@ class App(tk.Tk):
             item.enabled = old_state.get(path, True)
             self.items.append(item)
             self.item_by_path[path] = item
-            self.tree.insert("", "end", iid=path, values=(" ", name, "", "", "🔍"))
+            self.tree.insert("", "end", iid=path, values=(" ", name, "", "", ZOOM_ICON))
             self._update_tree_row(item)
 
-        self.log("Найдено изображений: {}.".format(len(self.items)))
+        self.log("Файлы: найдено изображений: {} в {}".format(len(self.items), folder))
         self._update_files_count()
         threading.Thread(target=self._load_thumbnails, daemon=True).start()
 
     def _load_thumbnails(self):
-        try:
-            size = int(self.thumbnail_max_size_var.get())
-        except Exception:
-            size = 48
+        size = self._get("thumbnail_max_size")
         snapshot = list(self.items)
         if not snapshot:
             self._files_ready = True
             return
         self._thumbs_active = True
         self.after(0, self._update_thumb_status)
+        started = time.time()
         for it in snapshot:
             try:
                 it.load_thumb(thumb_size=(size, size))
             except Exception as e:
                 it.error = str(e)
+            if it.error:
+                self._log_threadsafe("Миниатюры: {}: {}".format(it.name, it.error),
+                                     LOG_WARN)
             try:
                 self.after(0, self._update_tree_row, it)
             except Exception:
                 pass
         self._files_ready = True
         self._thumbs_active = False
+        self._log_threadsafe("Миниатюры: {} шт. за {:.2f} с".format(
+            len(snapshot), time.time() - started), LOG_DEBUG)
         self.after(0, self._update_thumb_status)
 
     def _update_thumb_status(self):
@@ -2571,20 +2590,21 @@ class App(tk.Tk):
     # --- Рендерер ---
 
     def _configure_renderer(self):
-        if not self.show_labels_var.get():
-            return  
-        scale = max(1, int(self.font_size_scale_var.get()))
-        size = int(self.font_size_var.get()) * scale
-        path = self.font_path_var.get()
+        if not self._get("show_labels"):
+            return
+        size = max(1, self._get("font_size"))
+        path = self._get("font_path")
         if path and os.path.isfile(path):
-            self.renderer.use_font(path, size)
+            self.renderer.set_font(size, path=path)
         else:
-            self.renderer.use_font_bytes(self._embedded_font_bytes, size,
-                                         name=EMBEDDED_FONT_NAME)
+            self.renderer.set_font(size, path=EMBEDDED_FONT_NAME,
+                                   data=self._embedded_font_bytes)
+        if not self.renderer.has_font():
+            self.log("Шрифт: не удалось загрузить шрифт подписей", LOG_WARN)
         self.renderer.set_styles(
-            bold=self.font_bold_var.get(),
-            italic=self.font_italic_var.get(),
-            underline=self.font_underline_var.get(),
+            bold=self.v["font_bold"].get(),
+            italic=self.v["font_italic"].get(),
+            underline=self.v["font_underline"].get(),
         )
 
     # --- Превью ---
@@ -2592,7 +2612,7 @@ class App(tk.Tk):
     def schedule_preview(self, delay=PREVIEW_DELAY, force=False):
         if not self._files_ready:
             return
-        if not bool(self.auto_preview_var.get()) and not force:
+        if not bool(self.v["auto_preview_update"].get()) and not force:
             return
         if self._preview_job is not None:
             try:
@@ -2619,19 +2639,26 @@ class App(tk.Tk):
         self._configure_renderer()
         renderer = self.renderer
         bg = self._current_bg_color()
-        preview_max_size = int(self.preview_max_size_var.get() or 500)
+        preview_max_size = self._get("preview_max_size") or 500
 
         self._preview_busy = True
         self.preview_busy_var.set("РЕНДЕР...")
 
         def worker():
+            started = time.time()
             try:
                 res = preview_grid(items, settings, renderer,
                                    preview_max_size=preview_max_size,
-                                   bg_override=bg)
+                                   bg_override=bg, log=self._log_threadsafe)
+                if res.ok:
+                    self._log_threadsafe("Превью: готово за {:.2f} с".format(
+                        time.time() - started), LOG_DEBUG)
                 self.after(0, self._apply_preview, res)
             except Exception as e:
-                self.after(0, lambda: self.preview_busy_var.set("ошибка: {}".format(e)))
+                msg = "{}: {}".format(type(e).__name__, e)
+                self._log_threadsafe("Превью: {}".format(msg), LOG_ERROR)
+                self._log_threadsafe("Превью: {}".format(
+                    traceback.format_exc().rstrip()), LOG_DEBUG)
             finally:
                 self.after(0, self._preview_done)
 
@@ -2644,6 +2671,7 @@ class App(tk.Tk):
 
     def _apply_preview(self, res: BuildResult):
         if not res.ok or res.image is None:
+            self.log("Превью: {}".format(res.message), LOG_WARN)
             return
         self._preview_pil = res.image
         self._preview_cells = res.cells or {}
@@ -2699,95 +2727,117 @@ class App(tk.Tk):
 
     # --- Сборка ---
 
-    def _current_bg_color(self) -> Tuple[int, int, int]:
-        if self.random_bg_color_var.get():
+    def _current_bg_color(self) -> tuple:
+        if self.v["random_bg_color"].get():
             return self._random_bg_color
-        return hex_to_rgb(self.bg_var.get())
+        return hex_to_rgb(self.v["bg_color"].get())
 
     def _collect_build_settings(self) -> dict:
-        return {
-            "gap": int(self.gap_var.get()),
-            "padding": int(self.padding_var.get()),
-            "line_spacing": int(self.line_space_var.get()),
-            "show_labels": bool(self.show_labels_var.get()),
-            "size_mode": self.size_mode_var.get(),
-            "bg_color": self._current_bg_color(),
-            "text_color": hex_to_rgb(self.text_var.get()),
-            "target_ratio": float(self.ratio_var.get()),
-            "force_cols": int(self.cols_var.get()),
-            "sort_key": self.sort_var.get(),
-            "random_bg_color": bool(self.random_bg_color_var.get()),
-            "img_align_x": self.img_align_x_var.get(),
-            "img_align_y": self.img_align_y_var.get(),
-            "label_position": self.label_pos_var.get(),
-            "label_align": self.label_align_var.get(),
-            "output_max_megapixels": int(self.output_max_megapixels_var.get() or 0),
-        }
+        settings = {key: self._get(key) for key, (_d, flags) in SETTINGS.items()
+                    if flags & PREVIEW}
+        settings["output_max_megapixels"] = self._get("output_max_megapixels")
+        settings["bg_color"] = self._current_bg_color()
+        settings["text_color"] = hex_to_rgb(settings["text_color"])
+        return settings
 
-    def _resolve_output_path(self) -> str:
-        name = self.output_file_var.get().strip() or "combined_grid.png"
+    def _output_template(self) -> str:
+        name = self.v["output_file"].get().strip() or SETTINGS["output_file"][0]
         if not name.lower().endswith(".png"):
             name += ".png"
-        out_dir = self.output_dir_var.get().strip() or self.input_folder_var.get()
-        return os.path.join(out_dir, name)
+        return name
+
+    def _resolve_output_name(self) -> str:
+        counter = max(0, self._get("output_counter"))
+        number = str(counter).zfill(COUNTER_DIGITS)
+        return COUNTER_RE.sub(number, self._output_template())
+
+    def _resolve_output_path(self) -> str:
+        out_dir = self.v["output_dir"].get().strip() or self.v["input_folder"].get()
+        return os.path.join(out_dir, self._resolve_output_name())
+
+    def _output_name_regex(self):
+        """Все имена, подходящие под шаблон (любое значение счётчика)."""
+        parts = COUNTER_RE.split(self._output_template())
+        pattern = r"\d{%d,}" % COUNTER_DIGITS
+        return re.compile(pattern.join(re.escape(p) for p in parts) + r"\Z",
+                          re.IGNORECASE if os.name == "nt" else 0)
+
+    def _update_output_hint(self):
+        has_mask = bool(COUNTER_RE.search(self.v["output_file"].get()))
+        self.counter_spin.state(["!disabled"] if has_mask else ["disabled"])
+        path = self._resolve_output_path()
+        text = "Будет сохранён: {}".format(path)
+        if os.path.isfile(path):
+            text += "  (уже есть, будет перезаписан)"
+        if not has_mask:
+            text += "\nДля нумерации добавьте {} в имя файла.".format(COUNTER_MASK)
+        self.output_hint_var.set(text)
 
     def open_folder(self):
-        self._open_path(self.input_folder_var.get())
+        self._open_path(self.v["input_folder"].get())
 
     def open_output_file(self):
         path = self._resolve_output_path()
         if not os.path.isfile(path):
-            messagebox.showinfo("Файл не найден",
-                                "Выходной файл ещё не создан:\n{}".format(path))
+            self._show_info("Файл не найден",
+                            "выходной файл ещё не создан:\n{}".format(path), LOG_WARN)
             return
         self._open_path(path)
 
     def run_build(self):
-        if not self.items:
-            messagebox.showerror("Ошибка", "Список файлов пуст.")
+        if self._building:
+            self.log("Сборка: уже выполняется", LOG_WARN)
             return
-        folder = self.input_folder_var.get()
+        if not self.items:
+            self._show_error("Сборка", "список файлов пуст")
+            return
+        folder = self.v["input_folder"].get()
         if not os.path.isdir(folder):
-            messagebox.showerror("Ошибка", "Папка не найдена.")
+            self._show_error("Сборка", "папка не найдена: {}".format(folder))
             return
 
         out_path = self._resolve_output_path()
         try:
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
         except Exception as e:
-            messagebox.showerror("Ошибка", "Не удалось создать папку:\n{}".format(e))
+            self._show_error("Сборка", "не удалось создать папку:\n{}".format(e))
             return
 
         settings = self._collect_build_settings()
         enabled = [it for it in self.items if it.enabled and it.width > 0]
         if not enabled:
-            messagebox.showerror("Ошибка", "Нет включённых файлов для сборки.")
+            self._show_error("Сборка", "нет включённых файлов для сборки")
             return
 
         self._configure_renderer()
         renderer = self.renderer
         bg = self._current_bg_color()
-        use_random_bg = bool(self.random_bg_color_var.get())
+        use_random_bg = bool(self.v["random_bg_color"].get())
 
-        self.log("Сборка: {} файлов".format(len(enabled)))
+        self.log("Сборка: запуск, файлов: {}".format(len(enabled)))
+        self.log("Сборка: параметры {}".format(settings), LOG_DEBUG)
+        if os.path.isfile(out_path):
+            self.log("Сборка: файл будет перезаписан: {}".format(out_path), LOG_WARN)
         self._building = True
         self.preview_busy_var.set("СБОРКА...")
 
         def worker():
             ok = False
+            started = time.time()
             try:
                 res = build_grid(enabled, out_path, settings, renderer,
                                  log=self._log_threadsafe, bg_override=bg)
                 ok = res.ok
                 if res.ok:
-                    self.after(0, lambda: self.log("Готово.\n"))
+                    self._log_threadsafe("Сборка: готово за {:.2f} с".format(
+                        time.time() - started))
                 else:
-                    self.after(0, lambda m=res.message: self.log("Ошибка: {}".format(m)))
+                    self._log_threadsafe("Сборка: {}".format(res.message), LOG_ERROR)
             except Exception as e:
-                tb = traceback.format_exc()
+                tb = traceback.format_exc().rstrip()
                 err_msg = "{}: {}".format(type(e).__name__, e) if str(e) else type(e).__name__
-                self.after(0, lambda m=err_msg, t=tb: self.log("ОШИБКА: {}\n{}".format(m, t)))
-                self.after(0, lambda m=err_msg: messagebox.showerror("Ошибка", m))
+                self._log_threadsafe("Сборка: {}".format(tb), LOG_DEBUG)
+                self.after(0, self._show_error, "Сборка", err_msg)
             finally:
                 if use_random_bg:
                     self.after(0, lambda: self._regen_random_bg(refresh_preview=False))
@@ -2798,6 +2848,7 @@ class App(tk.Tk):
     def _build_finished(self, ok: bool):
         self._building = False
         self.preview_busy_var.set("СБОРКА ЗАВЕРШЕНА" if ok else "СБОРКА: ОШИБКА")
+        self._update_output_hint()
 
 
 if __name__ == "__main__":
